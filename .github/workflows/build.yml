@@ -28,6 +28,8 @@ jobs:
             -install_name @rpath/canxele_loader.dylib \
             -framework Foundation \
             -framework UIKit \
+            -framework CoreGraphics \
+            -framework QuartzCore \
             -framework WebKit \
             -o dist/canxele_loader.dylib \
             src/canxele_loader.m
