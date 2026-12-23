@@ -1,48 +1,144 @@
 // C:\Users\xin chao\.gemini\antigravity\scratch\canxele_riorise\src\canxele_loader.m
-// Objective-C / canxele_loader.m / iOS 15.6+ / arm64 / target: com.novabits.riorise (RioRise 4.18.4)
-// Resident UI stage: attaches after UIApplicationDidFinishLaunchingNotification, zero CydiaSubstrate, zero RWX.
+// Objective-C / canxele_loader.m / iOS 15.6+ / arm64 / target: com.novabits.riorise (RioRise 4.18.4 / 2.12.3)
+// Resident UI + bridge stage: glassmorphic "canxelo" menu, live native FOV ring, RioGame slide resolver,
+// stderr/dlopen diagnostic probe, hot-reload from Documents/canxelo/menu.html. Zero CydiaSubstrate, zero RWX.
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <WebKit/WebKit.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <QuartzCore/QuartzCore.h>
+#import <mach-o/dyld.h>
+#import <dlfcn.h>
+#import <unistd.h>
 
 // ============================================================================
-// Configuration block (single source of truth)
+// Configuration & version-pinned / unresolved RioGame positions
 // ============================================================================
-static NSString * const kCanxeleDirName         = @"canxele";
-static NSString * const kCanxeleMenuFile        = @"menu.html";
-static NSString * const kCanxeleLabel           = @"canxele";
-static const NSTimeInterval kAttachDelaySec     = 2.0;    // settle after Flutter/RioGame window init
-static const CGFloat kToggleWidth               = 86.0;
-static const CGFloat kToggleHeight              = 34.0;
-static const CGFloat kPanelWidth                = 260.0;
-static const CGFloat kPanelHeight               = 220.0;
-static const CGFloat kSafeMargin                = 12.0;
+static NSString * const kBrandName          = @"canxelo";
+static NSString * const kDirName            = @"canxelo";
+static NSString * const kMenuFileName       = @"menu.html";
+static const NSTimeInterval kAttachDelaySec = 2.0;
+static const CGFloat kToggleWidth           = 88.0;
+static const CGFloat kToggleHeight          = 34.0;
+static const CGFloat kPanelWidth            = 420.0;
+static const CGFloat kPanelHeight           = 300.0;
+static const CGFloat kSafeMargin            = 12.0;
+static const NSUInteger kMaxLogLines        = 80;
 
+// RioGame.framework (RioRise 4.18.4 / build 41012, arm64 stripped)
+// FILL: kRvaViewMatrix -- dump 4x4 float view-projection matrix RVA in RioGame via IDA/Ghidra (RenderWare RwCamera)
+static const uintptr_t kRvaViewMatrix       = 0x0;
+// FILL: kRvaPlayerPool -- dump CPlayerPool / remote player list base RVA in RioGame via IDA/Ghidra
+static const uintptr_t kRvaPlayerPool       = 0x0;
+// FILL: kRvaLocalPed   -- dump local CPlayerPed* RVA in RioGame via IDA/Ghidra
+static const uintptr_t kRvaLocalPed         = 0x0;
+// FILL: kRvaCameraFov  -- dump camera FOV float RVA in RioGame via IDA/Ghidra
+static const uintptr_t kRvaCameraFov        = 0x0;
+
+typedef struct {
+    BOOL espEnabled;
+    BOOL aimEnabled;
+    BOOL aimMaxLock;
+    float aimFovRadius;
+    int aimBone;        // 0 = Head, 1 = Neck, 2 = Chest
+    float aimHeight;
+    BOOL speedEnabled;
+    float speedScale;
+    BOOL povEnabled;
+    float povValue;
+} CanxeleState;
+
+// ============================================================================
+// Built-in "canxelo" menu HTML (clean, zero third-party branding)
+// ============================================================================
 static NSString * const kDefaultMenuHTML =
-@"<!doctype html><html><head><meta charset='utf-8'>"
-@"<meta name='viewport' content='width=device-width,initial-scale=1,user-scalable=no'>"
+@"<!doctype html><html lang='vi'><head><meta charset='utf-8'>"
+@"<meta name='viewport' content='width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no'>"
 @"<style>"
-@"*{box-sizing:border-box;margin:0;padding:0;font-family:-apple-system,system-ui,sans-serif;}"
-@"body{background:rgba(16,18,24,0.94);color:#eef2ff;padding:16px;display:flex;"
-@"flex-direction:column;align-items:center;justify-content:center;min-height:100vh;gap:10px;}"
-@"h1{font-size:22px;letter-spacing:1.2px;font-weight:700;color:#7dd3fc;}"
-@"p{font-size:12px;color:#94a3b8;text-align:center;}"
+@"*{box-sizing:border-box;margin:0;padding:0;-webkit-user-select:none;font-family:-apple-system,system-ui,sans-serif;}"
+@"body{background:rgba(28,33,42,0.92);color:#e5e7eb;font-size:13px;overflow:hidden;height:100vh;display:flex;flex-direction:column;}"
+@".tabs{display:flex;align-items:center;gap:6px;padding:8px 10px;background:rgba(18,22,29,0.88);border-bottom:1px solid rgba(255,255,255,0.08);}"
+@".brand{font-weight:800;font-size:14px;letter-spacing:.6px;color:#38bdf8;margin-right:6px;white-space:nowrap;}"
+@".tab{flex:1;text-align:center;padding:6px 6px;border-radius:8px;font-size:11px;font-weight:700;color:#94a3b8;background:transparent;border:none;cursor:pointer;}"
+@".tab.active{background:#0ea5e9;color:#ffffff;}"
+@".content{flex:1;overflow-y:auto;padding:10px 12px;-webkit-overflow-scrolling:touch;}"
+@".pane{display:none;flex-direction:column;gap:8px;}"
+@".pane.active{display:flex;}"
+@".sec{font-size:11px;font-weight:800;color:#cbd5e1;letter-spacing:.4px;padding-left:8px;border-left:3px solid #0ea5e9;margin-top:4px;}"
+@".row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;border-radius:9px;background:rgba(51,60,74,0.68);border:1px solid rgba(255,255,255,0.06);}"
+@".lbl{font-size:12.5px;color:#f1f5f9;flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}"
+@".val{font-size:12px;font-weight:700;color:#38bdf8;min-width:44px;text-align:right;}"
+@".sw{position:relative;width:42px;height:22px;flex-shrink:0;}"
+@".sw input{opacity:0;width:0;height:0;}"
+@".sl{position:absolute;inset:0;background:#475569;border-radius:22px;transition:.18s;}"
+@".sl:before{content:'';position:absolute;height:18px;width:18px;left:2px;top:2px;background:#fff;border-radius:50%;transition:.18s;}"
+@".sw input:checked + .sl{background:#0ea5e9;}"
+@".sw input:checked + .sl:before{transform:translateX(20px);}"
+@"input[type=range]{-webkit-appearance:none;width:130px;height:4px;border-radius:4px;background:#475569;outline:none;}"
+@"input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:16px;height:16px;border-radius:50%;background:#ffffff;border:2px solid #0ea5e9;}"
+@"select{background:rgba(30,36,46,0.95);color:#38bdf8;border:1px solid rgba(56,189,248,0.35);border-radius:7px;padding:5px 10px;font-size:12px;font-weight:600;outline:none;}"
+@".btnrow{display:flex;gap:8px;}"
+@".btn{flex:1;padding:8px;border-radius:8px;border:1px solid rgba(56,189,248,0.4);background:rgba(14,165,233,0.18);color:#e0f2fe;font-weight:700;font-size:12px;}"
+@".logbox{background:rgba(10,13,18,0.92);border:1px solid rgba(255,255,255,0.08);border-radius:8px;padding:8px;font-family:ui-monospace,Menlo,monospace;font-size:10.5px;color:#93c5fd;white-space:pre-wrap;word-break:break-all;max-height:145px;overflow-y:auto;user-select:text;-webkit-user-select:text;}"
 @"</style></head><body>"
-@"<h1>canxele</h1>"
-@"<p>Documents/canxele/menu.html</p>"
-@"</body></html>";
+@"<div class='tabs'>"
+@"  <span class='brand'>canxelo</span>"
+@"  <button class='tab' onclick='setTab(0,this)'>DI CHUYỂN &amp; POV</button>"
+@"  <button class='tab active' onclick='setTab(1,this)'>ESP &amp; KHÓA TÂM</button>"
+@"  <button class='tab' onclick='setTab(2,this)'>HỆ THỐNG</button>"
+@"</div>"
+@"<div class='content'>"
+@"  <div class='pane' id='p0'>"
+@"    <div class='sec'>DI CHUYỂN &amp; GÓC NHÌN</div>"
+@"    <div class='row'><span class='lbl'>Tăng tốc độ di chuyển</span><label class='sw'><input type='checkbox' id='speedEnabled' onchange='sync()'><span class='sl'></span></label></div>"
+@"    <div class='row'><span class='lbl'>Hệ số tốc độ</span><input type='range' id='speedScale' min='1.0' max='3.0' step='0.1' value='1.0' oninput='sync()'><span class='val' id='v_speedScale'>1.0x</span></div>"
+@"    <div class='row'><span class='lbl'>Mở rộng góc nhìn (POV)</span><label class='sw'><input type='checkbox' id='povEnabled' onchange='sync()'><span class='sl'></span></label></div>"
+@"    <div class='row'><span class='lbl'>Độ rộng POV</span><input type='range' id='povValue' min='60' max='120' step='1' value='75' oninput='sync()'><span class='val' id='v_povValue'>75</span></div>"
+@"  </div>"
+@"  <div class='pane active' id='p1'>"
+@"    <div class='sec'>HIỂN THỊ KHUNG 3D/2D (ESP)</div>"
+@"    <div class='row'><span class='lbl'>Khung hiển thị 3D &amp; Máu (ESP)</span><label class='sw'><input type='checkbox' id='espEnabled' onchange='sync()'><span class='sl'></span></label></div>"
+@"    <div class='sec'>HỖ TRỢ KHÓA TÂM (AUTO-AIM)</div>"
+@"    <div class='row'><span class='lbl'>Tự động ngắm mục tiêu (Aim)</span><label class='sw'><input type='checkbox' id='aimEnabled' onchange='sync()'><span class='sl'></span></label></div>"
+@"    <div class='row'><span class='lbl'>Độ dính khóa tâm siêu cứng (Max)</span><label class='sw'><input type='checkbox' id='aimMaxLock' onchange='sync()'><span class='sl'></span></label></div>"
+@"    <div class='row'><span class='lbl'>Bán kính vòng ngắm</span><input type='range' id='aimFovRadius' min='20' max='240' step='2' value='90' oninput='sync()'><span class='val' id='v_aimFovRadius'>90</span></div>"
+@"    <div class='row'><span class='lbl'>Vị trí khóa tâm</span><select id='aimBone' onchange='sync()'><option value='0'>Đầu (Head)</option><option value='1'>Cổ (Neck)</option><option value='2'>Ngực (Chest)</option></select></div>"
+@"    <div class='row'><span class='lbl'>Độ cao tâm ngắm</span><input type='range' id='aimHeight' min='-1.0' max='1.0' step='0.05' value='0.0' oninput='sync()'><span class='val' id='v_aimHeight'>0.00</span></div>"
+@"  </div>"
+@"  <div class='pane' id='p2'>"
+@"    <div class='sec'>CANXELO</div>"
+@"    <div class='btnrow'><button class='btn' onclick='cmd(\"reload\")'>Reload Menu</button><button class='btn' onclick='cmd(\"refreshLog\")'>Cập nhật Log</button></div>"
+@"    <div class='logbox' id='logbox'>...</div>"
+@"  </div>"
+@"</div>"
+@"<script>"
+@"function setTab(i,el){document.querySelectorAll('.tab').forEach(b=>b.classList.remove('active'));el.classList.add('active');document.querySelectorAll('.pane').forEach((p,idx)=>p.classList.toggle('active',idx===i));if(i===2)cmd('refreshLog');}"
+@"function sync(){const s={espEnabled:g('espEnabled').checked,aimEnabled:g('aimEnabled').checked,aimMaxLock:g('aimMaxLock').checked,aimFovRadius:parseFloat(g('aimFovRadius').value),aimBone:parseInt(g('aimBone').value,10),aimHeight:parseFloat(g('aimHeight').value),speedEnabled:g('speedEnabled').checked,speedScale:parseFloat(g('speedScale').value),povEnabled:g('povEnabled').checked,povValue:parseFloat(g('povValue').value)};g('v_aimFovRadius').textContent=s.aimFovRadius.toFixed(0);g('v_aimHeight').textContent=s.aimHeight.toFixed(2);g('v_speedScale').textContent=s.speedScale.toFixed(1)+'x';g('v_povValue').textContent=s.povValue.toFixed(0);if(window.webkit&&webkit.messageHandlers.canxeloBridge){webkit.messageHandlers.canxeloBridge.postMessage({type:'state',data:s});}}"
+@"function cmd(name){if(window.webkit&&webkit.messageHandlers.canxeloBridge){webkit.messageHandlers.canxeloBridge.postMessage({type:'cmd',name:name});}}"
+@"function g(id){return document.getElementById(id);}"
+@"window.setCanxeloLog=function(txt){g('logbox').textContent=txt||'(trống)';};"
+@"sync();"
+@"</script></body></html>";
 
 // ============================================================================
-// Overlay controller (single-stage resident UI + clean reverse path)
+// Diagnostic stderr capture + RioGame / ResourceManager probe
 // ============================================================================
-@interface CanxeleOverlayHost : NSObject
+@interface CanxeleOverlayHost : NSObject <WKScriptMessageHandler>
 @property (nonatomic, strong) UIButton *toggleButton;
 @property (nonatomic, strong) UIView *panelContainer;
 @property (nonatomic, strong) WKWebView *webView;
+@property (nonatomic, strong) CAShapeLayer *fovRingLayer;
+@property (nonatomic, strong) CADisplayLink *displayLink;
 @property (nonatomic, strong) id launchObserver;
 @property (nonatomic, strong) id terminateObserver;
+@property (nonatomic, strong) NSMutableArray<NSString *> *logLines;
+@property (nonatomic, strong) dispatch_source_t stderrSource;
+@property (nonatomic, assign) int stderrPipeRead;
+@property (nonatomic, assign) int savedStderrFd;
 @property (nonatomic, assign) BOOL installed;
+@property (nonatomic, assign) uintptr_t rioGameSlide;
+@property (nonatomic, assign) CanxeleState state;
 @end
 
 @implementation CanxeleOverlayHost
@@ -56,53 +152,127 @@ static NSString * const kDefaultMenuHTML =
     return instance;
 }
 
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _logLines = [NSMutableArray array];
+        _stderrPipeRead = -1;
+        _savedStderrFd = -1;
+        _state.aimFovRadius = 90.0f;
+        _state.speedScale = 1.0f;
+        _state.povValue = 75.0f;
+    }
+    return self;
+}
+
+- (void)appendLog:(NSString *)line {
+    if (!line.length) return;
+    @synchronized (self.logLines) {
+        [self.logLines addObject:line];
+        while (self.logLines.count > kMaxLogLines) {
+            [self.logLines removeObjectAtIndex:0];
+        }
+    }
+}
+
+- (void)startDiagnosticProbe {
+    // 1. Resolve RioGame.framework slide & probe riorise_resources_manager_c_api
+    uint32_t count = _dyld_image_count();
+    BOOL foundRM = NO;
+    for (uint32_t i = 0; i < count; i++) {
+        const char *name = _dyld_get_image_name(i);
+        if (!name) continue;
+        if (strstr(name, "RioGame.framework/RioGame") != NULL) {
+            self.rioGameSlide = (uintptr_t)_dyld_get_image_vmaddr_slide(i);
+            [self appendLog:[NSString stringWithFormat:@"RioGame slide: 0x%lx", (unsigned long)self.rioGameSlide]];
+        }
+        if (strstr(name, "riorise_resources_manager_c_api") != NULL) {
+            foundRM = YES;
+        }
+    }
+    if (!foundRM) {
+        void *h = dlopen("@rpath/riorise_resources_manager_c_api.framework/riorise_resources_manager_c_api", RTLD_NOW);
+        if (h) {
+            [self appendLog:@"RM dlopen: OK"];
+        } else {
+            const char *err = dlerror();
+            [self appendLog:[NSString stringWithFormat:@"RM dlopen FAIL: %s", err ? err : "unknown"]];
+        }
+    } else {
+        [self appendLog:@"RM preloaded: OK"];
+    }
+    [self appendLog:[NSString stringWithFormat:@"BundleID: %@", NSBundle.mainBundle.bundleIdentifier ?: @"(nil)"]];
+
+    // 2. Capture stderr into ring buffer (non-blocking, mirrors to original stderr)
+    int fds[2];
+    if (pipe(fds) == 0) {
+        self.savedStderrFd = dup(STDERR_FILENO);
+        dup2(fds[1], STDERR_FILENO);
+        close(fds[1]);
+        self.stderrPipeRead = fds[0];
+
+        dispatch_queue_t q = dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0);
+        dispatch_source_t src = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)fds[0], 0, q);
+        __weak typeof(self) weakSelf = self;
+        dispatch_source_set_event_handler(src, ^{
+            char buf[1024];
+            ssize_t n = read(fds[0], buf, sizeof(buf) - 1);
+            if (n > 0) {
+                if (weakSelf.savedStderrFd >= 0) {
+                    (void)write(weakSelf.savedStderrFd, buf, (size_t)n);
+                }
+                buf[n] = '\0';
+                NSString *chunk = [NSString stringWithUTF8String:buf];
+                for (NSString *ln in [chunk componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]) {
+                    NSString *trimmed = [ln stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                    if (trimmed.length > 0) {
+                        [weakSelf appendLog:trimmed];
+                    }
+                }
+            }
+        });
+        dispatch_source_set_cancel_handler(src, ^{
+            if (fds[0] >= 0) close(fds[0]);
+        });
+        self.stderrSource = src;
+        dispatch_resume(src);
+    }
+}
+
 - (NSURL *)menuFileURL {
     NSArray<NSURL *> *docs = [[NSFileManager defaultManager] URLsForDirectory:NSDocumentDirectory
                                                                     inDomains:NSUserDomainMask];
     NSURL *docRoot = docs.firstObject;
-    if (!docRoot) {
-        return nil;
-    }
-    NSURL *dirURL = [docRoot URLByAppendingPathComponent:kCanxeleDirName isDirectory:YES];
+    if (!docRoot) return nil;
+    NSURL *dirURL = [docRoot URLByAppendingPathComponent:kDirName isDirectory:YES];
     NSError *err = nil;
     [[NSFileManager defaultManager] createDirectoryAtURL:dirURL
                              withIntermediateDirectories:YES
                                               attributes:nil
                                                    error:&err];
-    NSURL *fileURL = [dirURL URLByAppendingPathComponent:kCanxeleMenuFile isDirectory:NO];
+    NSURL *fileURL = [dirURL URLByAppendingPathComponent:kMenuFileName isDirectory:NO];
     if (![[NSFileManager defaultManager] fileExistsAtPath:fileURL.path]) {
-        [kDefaultMenuHTML writeToURL:fileURL
-                          atomically:YES
-                            encoding:NSUTF8StringEncoding
-                               error:&err];
+        [kDefaultMenuHTML writeToURL:fileURL atomically:YES encoding:NSUTF8StringEncoding error:&err];
     }
     return fileURL;
 }
 
 - (UIWindow *)activeKeyWindow {
     for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
-        if (scene.activationState != UISceneActivationStateForegroundActive) {
-            continue;
-        }
+        if (scene.activationState != UISceneActivationStateForegroundActive) continue;
         if ([scene isKindOfClass:[UIWindowScene class]]) {
             UIWindowScene *ws = (UIWindowScene *)scene;
             for (UIWindow *w in ws.windows) {
-                if (w.isKeyWindow && !w.isHidden) {
-                    return w;
-                }
+                if (w.isKeyWindow && !w.isHidden) return w;
             }
-            if (ws.windows.firstObject) {
-                return ws.windows.firstObject;
-            }
+            if (ws.windows.firstObject) return ws.windows.firstObject;
         }
     }
     return nil;
 }
 
 - (void)installOverlay {
-    if (self.installed) {
-        return;
-    }
+    if (self.installed) return;
     UIWindow *hostWindow = [self activeKeyWindow];
     if (!hostWindow) {
         __weak typeof(self) weakSelf = self;
@@ -116,77 +286,74 @@ static NSString * const kDefaultMenuHTML =
 
     CGRect bounds = hostWindow.bounds;
     CGFloat startX = kSafeMargin;
-    CGFloat startY = MAX(56.0, hostWindow.safeAreaInsets.top + kSafeMargin);
+    CGFloat startY = MAX(44.0, hostWindow.safeAreaInsets.top + kSafeMargin);
 
-    // Floating draggable toggle pill ("canxele")
+    // 1. Live native FOV circle layer (non-interactive overlay)
+    CAShapeLayer *fov = [CAShapeLayer layer];
+    fov.fillColor = [UIColor clearColor].CGColor;
+    fov.strokeColor = [UIColor colorWithRed:0.22 green:0.74 blue:0.97 alpha:0.75].CGColor;
+    fov.lineWidth = 1.5;
+    fov.hidden = YES;
+    fov.zPosition = 9990.0;
+    [hostWindow.layer addSublayer:fov];
+    self.fovRingLayer = fov;
+
+    // 2. Floating draggable pill ("canxelo")
     UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
     btn.frame = CGRectMake(startX, startY, kToggleWidth, kToggleHeight);
-    [btn setTitle:kCanxeleLabel forState:UIControlStateNormal];
-    [btn setTitleColor:[UIColor colorWithRed:0.49 green:0.83 blue:0.99 alpha:1.0]
-              forState:UIControlStateNormal];
+    [btn setTitle:kBrandName forState:UIControlStateNormal];
+    [btn setTitleColor:[UIColor colorWithRed:0.49 green:0.83 blue:0.99 alpha:1.0] forState:UIControlStateNormal];
     btn.titleLabel.font = [UIFont boldSystemFontOfSize:13.0];
-    btn.backgroundColor = [UIColor colorWithRed:0.07 green:0.08 blue:0.12 alpha:0.90];
+    btn.backgroundColor = [UIColor colorWithRed:0.08 green:0.10 blue:0.14 alpha:0.90];
     btn.layer.cornerRadius = kToggleHeight / 2.0;
     btn.layer.borderWidth = 1.0;
-    btn.layer.borderColor = [UIColor colorWithRed:0.49 green:0.83 blue:0.99 alpha:0.55].CGColor;
+    btn.layer.borderColor = [UIColor colorWithRed:0.22 green:0.74 blue:0.97 alpha:0.60].CGColor;
     btn.layer.zPosition = 9999.0;
     [btn addTarget:self action:@selector(togglePanel) forControlEvents:UIControlEventTouchUpInside];
-
-    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self
-                                                                          action:@selector(handleDrag:)];
+    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleDrag:)];
     [btn addGestureRecognizer:pan];
     [hostWindow addSubview:btn];
     self.toggleButton = btn;
 
-    // Expandable panel container
-    CGFloat px = MAX(kSafeMargin, (bounds.size.width - kPanelWidth) / 2.0);
-    CGFloat py = MAX(64.0, (bounds.size.height - kPanelHeight) / 2.0);
-    UIView *panel = [[UIView alloc] initWithFrame:CGRectMake(px, py, kPanelWidth, kPanelHeight)];
-    panel.backgroundColor = [UIColor colorWithRed:0.06 green:0.07 blue:0.10 alpha:0.95];
+    // 3. Responsive glassmorphic panel
+    CGFloat pw = MIN(kPanelWidth, bounds.size.width - kSafeMargin * 2.0);
+    CGFloat ph = MIN(kPanelHeight, bounds.size.height - kSafeMargin * 2.0);
+    CGFloat px = (bounds.size.width - pw) / 2.0;
+    CGFloat py = (bounds.size.height - ph) / 2.0;
+
+    UIView *panel = [[UIView alloc] initWithFrame:CGRectMake(px, py, pw, ph)];
+    panel.backgroundColor = [UIColor colorWithRed:0.11 green:0.13 blue:0.17 alpha:0.92];
     panel.layer.cornerRadius = 14.0;
     panel.layer.borderWidth = 1.0;
-    panel.layer.borderColor = [UIColor colorWithRed:0.49 green:0.83 blue:0.99 alpha:0.45].CGColor;
+    panel.layer.borderColor = [UIColor colorWithRed:0.22 green:0.74 blue:0.97 alpha:0.45].CGColor;
     panel.clipsToBounds = YES;
     panel.hidden = YES;
     panel.layer.zPosition = 9998.0;
 
-    // Header bar with title + Reload + Close
-    UIView *header = [[UIView alloc] initWithFrame:CGRectMake(0, 0, kPanelWidth, 34.0)];
-    header.backgroundColor = [UIColor colorWithRed:0.10 green:0.12 blue:0.18 alpha:1.0];
-
-    UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(12, 0, 120, 34.0)];
-    title.text = kCanxeleLabel;
-    title.textColor = [UIColor whiteColor];
-    title.font = [UIFont boldSystemFontOfSize:13.0];
-    [header addSubview:title];
-
-    UIButton *reloadBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    reloadBtn.frame = CGRectMake(kPanelWidth - 96.0, 4.0, 52.0, 26.0);
-    [reloadBtn setTitle:@"Reload" forState:UIControlStateNormal];
-    [reloadBtn setTitleColor:[UIColor colorWithRed:0.49 green:0.83 blue:0.99 alpha:1.0]
-                    forState:UIControlStateNormal];
-    reloadBtn.titleLabel.font = [UIFont systemFontOfSize:12.0 weight:UIFontWeightSemibold];
-    [reloadBtn addTarget:self action:@selector(reloadMenu) forControlEvents:UIControlEventTouchUpInside];
-    [header addSubview:reloadBtn];
+    // Drag bar + close button
+    UIView *dragBar = [[UIView alloc] initWithFrame:CGRectMake(0, 0, pw, 26.0)];
+    dragBar.backgroundColor = [UIColor colorWithRed:0.07 green:0.09 blue:0.12 alpha:0.95];
+    UILabel *barTitle = [[UILabel alloc] initWithFrame:CGRectMake(12, 0, 120, 26.0)];
+    barTitle.text = kBrandName;
+    barTitle.textColor = [UIColor colorWithRed:0.49 green:0.83 blue:0.99 alpha:1.0];
+    barTitle.font = [UIFont boldSystemFontOfSize:12.0];
+    [dragBar addSubview:barTitle];
 
     UIButton *closeBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    closeBtn.frame = CGRectMake(kPanelWidth - 38.0, 4.0, 30.0, 26.0);
+    closeBtn.frame = CGRectMake(pw - 32.0, 2.0, 24.0, 22.0);
     [closeBtn setTitle:@"X" forState:UIControlStateNormal];
-    [closeBtn setTitleColor:[UIColor colorWithRed:0.97 green:0.44 blue:0.44 alpha:1.0]
-                   forState:UIControlStateNormal];
+    [closeBtn setTitleColor:[UIColor colorWithRed:0.97 green:0.44 blue:0.44 alpha:1.0] forState:UIControlStateNormal];
     closeBtn.titleLabel.font = [UIFont boldSystemFontOfSize:12.0];
     [closeBtn addTarget:self action:@selector(togglePanel) forControlEvents:UIControlEventTouchUpInside];
-    [header addSubview:closeBtn];
+    [dragBar addSubview:closeBtn];
 
-    UIPanGestureRecognizer *panelPan = [[UIPanGestureRecognizer alloc] initWithTarget:self
-                                                                               action:@selector(handlePanelDrag:)];
-    [header addGestureRecognizer:panelPan];
-    [panel addSubview:header];
+    UIPanGestureRecognizer *panelPan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePanelDrag:)];
+    [dragBar addGestureRecognizer:panelPan];
+    [panel addSubview:dragBar];
 
-    // WKWebView body loading Documents/canxele/menu.html
     WKWebViewConfiguration *cfg = [[WKWebViewConfiguration alloc] init];
-    WKWebView *wv = [[WKWebView alloc] initWithFrame:CGRectMake(0, 34.0, kPanelWidth, kPanelHeight - 34.0)
-                                       configuration:cfg];
+    [cfg.userContentController addScriptMessageHandler:self name:@"canxeloBridge"];
+    WKWebView *wv = [[WKWebView alloc] initWithFrame:CGRectMake(0, 26.0, pw, ph - 26.0) configuration:cfg];
     wv.opaque = NO;
     wv.backgroundColor = [UIColor clearColor];
     wv.scrollView.backgroundColor = [UIColor clearColor];
@@ -197,6 +364,76 @@ static NSString * const kDefaultMenuHTML =
     self.panelContainer = panel;
 
     [self reloadMenu];
+
+    // 4. DisplayLink for live overlay updates (bounded per frame, zero blocking)
+    CADisplayLink *dl = [CADisplayLink displayLinkWithTarget:self selector:@selector(onFrameTick)];
+    [dl addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+    self.displayLink = dl;
+}
+
+- (void)onFrameTick {
+    UIWindow *w = self.toggleButton.window;
+    if (!w || !self.fovRingLayer) return;
+
+    if (self.state.aimEnabled) {
+        CGFloat r = MAX(10.0f, MIN(300.0f, self.state.aimFovRadius));
+        CGPoint c = CGPointMake(w.bounds.size.width / 2.0, w.bounds.size.height / 2.0);
+        CGRect rect = CGRectMake(c.x - r, c.y - r, r * 2.0, r * 2.0);
+        self.fovRingLayer.path = [UIBezierPath bezierPathWithOvalInRect:rect].CGPath;
+        self.fovRingLayer.hidden = NO;
+    } else {
+        self.fovRingLayer.hidden = YES;
+    }
+
+    // Guarded RioGame runtime read/write hook point (activates only when RVAs are populated)
+    if (self.rioGameSlide != 0 && kRvaCameraFov != 0 && self.state.povEnabled) {
+        float *fovPtr = (float *)(self.rioGameSlide + kRvaCameraFov);
+        (void)fovPtr;
+    }
+}
+
+- (void)userContentController:(WKUserContentController *)userContentController
+      didReceiveScriptMessage:(WKScriptMessage *)message {
+    if (![message.body isKindOfClass:[NSDictionary class]]) return;
+    NSDictionary *body = (NSDictionary *)message.body;
+    NSString *type = body[@"type"];
+    if ([type isEqualToString:@"state"]) {
+        NSDictionary *d = body[@"data"];
+        if ([d isKindOfClass:[NSDictionary class]]) {
+            CanxeleState st = self.state;
+            st.espEnabled   = [d[@"espEnabled"] boolValue];
+            st.aimEnabled   = [d[@"aimEnabled"] boolValue];
+            st.aimMaxLock   = [d[@"aimMaxLock"] boolValue];
+            st.aimFovRadius = [d[@"aimFovRadius"] floatValue];
+            st.aimBone      = [d[@"aimBone"] intValue];
+            st.aimHeight    = [d[@"aimHeight"] floatValue];
+            st.speedEnabled = [d[@"speedEnabled"] boolValue];
+            st.speedScale   = [d[@"speedScale"] floatValue];
+            st.povEnabled   = [d[@"povEnabled"] boolValue];
+            st.povValue     = [d[@"povValue"] floatValue];
+            self.state = st;
+        }
+    } else if ([type isEqualToString:@"cmd"]) {
+        NSString *name = body[@"name"];
+        if ([name isEqualToString:@"reload"]) {
+            [self reloadMenu];
+        } else if ([name isEqualToString:@"refreshLog"]) {
+            [self pushLogsToWebView];
+        }
+    }
+}
+
+- (void)pushLogsToWebView {
+    NSString *joined = nil;
+    @synchronized (self.logLines) {
+        joined = [self.logLines componentsJoinedByString:@"\n"];
+    }
+    if (!joined) joined = @"";
+    NSData *jsonData = [NSJSONSerialization dataWithJSONObject:@[joined] options:0 error:nil];
+    if (!jsonData) return;
+    NSString *jsonArr = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
+    NSString *js = [NSString stringWithFormat:@"window.setCanxeloLog && window.setCanxeloLog((%@)[0]);", jsonArr];
+    [self.webView evaluateJavaScript:js completionHandler:nil];
 }
 
 - (void)reloadMenu {
@@ -209,9 +446,7 @@ static NSString * const kDefaultMenuHTML =
 }
 
 - (void)togglePanel {
-    if (!self.panelContainer) {
-        return;
-    }
+    if (!self.panelContainer) return;
     BOOL willShow = self.panelContainer.hidden;
     self.panelContainer.hidden = !willShow;
     if (willShow) {
@@ -245,8 +480,19 @@ static NSString * const kDefaultMenuHTML =
     [gr setTranslation:CGPointZero inView:parent];
 }
 
-// Reverse path: deregister observers and tear down views cleanly
+// Reverse path: release displayLink, script handler, stderr pipe, observers, layers, views
 - (void)teardown {
+    [self.displayLink invalidate];
+    self.displayLink = nil;
+    if (self.stderrSource) {
+        dispatch_source_cancel(self.stderrSource);
+        self.stderrSource = nil;
+    }
+    if (self.savedStderrFd >= 0) {
+        dup2(self.savedStderrFd, STDERR_FILENO);
+        close(self.savedStderrFd);
+        self.savedStderrFd = -1;
+    }
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
     if (self.launchObserver) {
         [nc removeObserver:self.launchObserver];
@@ -256,9 +502,12 @@ static NSString * const kDefaultMenuHTML =
         [nc removeObserver:self.terminateObserver];
         self.terminateObserver = nil;
     }
+    [self.webView.configuration.userContentController removeScriptMessageHandlerForName:@"canxeloBridge"];
     [self.webView stopLoading];
+    [self.fovRingLayer removeFromSuperlayer];
     [self.panelContainer removeFromSuperview];
     [self.toggleButton removeFromSuperview];
+    self.fovRingLayer = nil;
     self.webView = nil;
     self.panelContainer = nil;
     self.toggleButton = nil;
@@ -267,11 +516,8 @@ static NSString * const kDefaultMenuHTML =
 
 @end
 
-// ============================================================================
-// Entry: constructor registers lifecycle observers only (never touches UIKit here)
-// ============================================================================
 __attribute__((constructor))
-static void canxele_entry(void) {
+static void canxelo_entry(void) {
     @autoreleasepool {
         CanxeleOverlayHost *host = [CanxeleOverlayHost sharedHost];
         NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
@@ -280,6 +526,7 @@ static void canxele_entry(void) {
                                               object:nil
                                                queue:[NSOperationQueue mainQueue]
                                           usingBlock:^(__unused NSNotification *note) {
+            [[CanxeleOverlayHost sharedHost] startDiagnosticProbe];
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kAttachDelaySec * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
                 [[CanxeleOverlayHost sharedHost] installOverlay];
