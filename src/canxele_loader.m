@@ -1,7 +1,7 @@
 // C:\Users\xin chao\.gemini\antigravity\scratch\canxele_riorise\src\canxele_loader.m
 // Objective-C / canxele_loader.m / iOS 15.6+ / arm64 / target: com.novabits.riorise (RioRise 4.18.4 / 2.12.3)
-// v8: NSURLError -3000 fix + launch-time RioGame chained-fixup GOT & addend-slot swaps
-// (dlsym, glUseProgram, glDrawElements, glDrawArrays) + EAGLContext frame boundary + active-uniform auto-discovery + cumulative UITouch steering.
+// v9: NSURLError -3000 fix + RioGame GOT/addend/dlsym swaps + __DATA/__DATASTUB runtime pointer scan
+// + EAGLContext frame boundary + active-uniform auto-discovery + cumulative UITouch steering.
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
@@ -13,6 +13,7 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <mach-o/dyld.h>
+#import <mach-o/loader.h>
 #import <mach/mach.h>
 #import <dlfcn.h>
 #import <os/lock.h>
@@ -27,7 +28,7 @@
 static NSString * const kBrandName          = @"canxelo";
 static NSString * const kDirName            = @"canxelo";
 static NSString * const kMenuFileName       = @"menu.html";
-static NSString * const kMenuVersionMarker  = @"<!-- canxelo-v8 -->";
+static NSString * const kMenuVersionMarker  = @"<!-- canxelo-v9 -->";
 static const NSTimeInterval kAttachDelaySec = 2.0;
 static const CGFloat kToggleWidth           = 88.0;
 static const CGFloat kToggleHeight          = 34.0;
@@ -82,13 +83,13 @@ typedef struct {
 
 #define MAX_FRAME_TARGETS 64
 #define MAX_PROG_CACHE    64
-#define MAX_GOT_SWAPS     32
+#define MAX_GOT_SWAPS     256
 
 // ============================================================================
-// Clean minimal "canxelo" menu HTML (v8)
+// Clean minimal "canxelo" menu HTML (v9)
 // ============================================================================
 static NSString * const kDefaultMenuHTML =
-@"<!-- canxelo-v8 -->"
+@"<!-- canxelo-v9 -->"
 @"<!doctype html><html lang='vi'><head><meta charset='utf-8'>"
 @"<meta name='viewport' content='width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no'>"
 @"<style>"
@@ -182,7 +183,7 @@ static NSString * const kDefaultMenuHTML =
 @end
 
 // ============================================================================
-// ObjC Table-Swap & Chained-Fixup Slot Swap Registries + Clean Reverse Path
+// ObjC Table-Swap & Slot-Swap Registries + Clean Reverse Path
 // ============================================================================
 typedef struct {
     Class cls;
@@ -194,6 +195,7 @@ typedef struct {
 typedef struct {
     void **slot;
     void *origSlotVal;
+    BOOL needsProt;
 } GotSwapRecord;
 
 static SwizzleRecord gSwizzles[16];
@@ -248,6 +250,13 @@ static BOOL write_got_slot(void **slot, void *newVal, void **outOrigVal, kern_re
     return YES;
 }
 
+static BOOL slot_already_swapped(void **slot) {
+    for (int i = 0; i < gGotSwapCount; i++) {
+        if (gGotSwaps[i].slot == slot) return YES;
+    }
+    return NO;
+}
+
 static BOOL install_slot_swap(uintptr_t imageBase, RioSlotSpec spec, const char *symName, void *hookFn, void **outRealFn) {
     void **slot = (void **)(imageBase + spec.rva);
     void *expectedReal = dlsym(RTLD_DEFAULT, symName);
@@ -272,7 +281,7 @@ static BOOL install_slot_swap(uintptr_t imageBase, RioSlotSpec spec, const char 
 
     if (outRealFn && !*outRealFn) *outRealFn = expectedReal;
     if (gGotSwapCount < MAX_GOT_SWAPS) {
-        gGotSwaps[gGotSwapCount++] = (GotSwapRecord){ slot, origSlotVal };
+        gGotSwaps[gGotSwapCount++] = (GotSwapRecord){ slot, origSlotVal, YES };
     }
     return YES;
 }
@@ -280,8 +289,11 @@ static BOOL install_slot_swap(uintptr_t imageBase, RioSlotSpec spec, const char 
 static void restore_all_got_swaps(void) {
     for (int i = gGotSwapCount - 1; i >= 0; i--) {
         GotSwapRecord r = gGotSwaps[i];
-        if (r.slot && r.origSlotVal) {
+        if (!r.slot || !r.origSlotVal) continue;
+        if (r.needsProt) {
             write_got_slot(r.slot, r.origSlotVal, NULL, NULL);
+        } else {
+            *r.slot = r.origSlotVal;
         }
     }
     gGotSwapCount = 0;
@@ -327,6 +339,9 @@ static uint32_t gDiagFrames = 0;
 static uint32_t gDiagDrawEl = 0;
 static uint32_t gDiagDrawArr = 0;
 static uint32_t gDiagUseProg = 0;
+static uint32_t gDiagLastLoggedEl = 0;
+static uint32_t gDiagLastLoggedArr = 0;
+static uint32_t gDiagLogCount = 0;
 
 static const ProgUniformInfo *inspect_and_cache_program(GLuint program) {
     if (program == 0) return NULL;
@@ -472,7 +487,11 @@ static void on_gl_frame_present(void) {
     os_unfair_lock_unlock(&gTargetLock);
 
     gDiagFrames++;
-    if (gDiagFrames == 3 || gDiagFrames == 90) {
+    BOOL changed = (gDiagDrawEl != gDiagLastLoggedEl || gDiagDrawArr != gDiagLastLoggedArr);
+    if (gDiagLogCount < 16 && (gDiagFrames == 3 || (gDiagFrames % 180 == 0) || (changed && gDiagLastLoggedEl == 0 && gDiagLastLoggedArr == 0))) {
+        gDiagLastLoggedEl = gDiagDrawEl;
+        gDiagLastLoggedArr = gDiagDrawArr;
+        gDiagLogCount++;
         [[CanxeloHost sharedHost] appendLog:[NSString stringWithFormat:@"[GL FRAME #%u] useProg=%u el=%u arr=%u tgts=%d",
                                              gDiagFrames, gDiagUseProg, gDiagDrawEl, gDiagDrawArr, gPendingCount]];
     }
@@ -609,24 +628,93 @@ static void *hook_dlsym(void *handle, const char *symbol) {
     return NO;
 }
 
-- (uintptr_t)findRioGameBase {
+- (BOOL)findRioGameHeader:(const struct mach_header_64 **)outHeader slide:(intptr_t *)outSlide {
     uint32_t count = _dyld_image_count();
     for (uint32_t i = 0; i < count; i++) {
         const char *name = _dyld_get_image_name(i);
         if (name && strstr(name, "RioGame.framework/RioGame") != NULL) {
-            return (uintptr_t)_dyld_get_image_header(i);
+            if (outHeader) *outHeader = (const struct mach_header_64 *)_dyld_get_image_header(i);
+            if (outSlide) *outSlide = _dyld_get_image_vmaddr_slide(i);
+            return YES;
         }
     }
-    return 0;
+    return NO;
+}
+
+- (void)scanRioGameWritableSegments:(const char *)tag {
+    const struct mach_header_64 *mh = NULL;
+    intptr_t slide = 0;
+    if (![self findRioGameHeader:&mh slide:&slide] || !mh) return;
+
+    void *realUseProg = dlsym(RTLD_DEFAULT, "glUseProgram");
+    void *realDrawEl  = dlsym(RTLD_DEFAULT, "glDrawElements");
+    void *realDrawArr = dlsym(RTLD_DEFAULT, "glDrawArrays");
+    if (!orig_glUseProgram && realUseProg) orig_glUseProgram = (void (*)(GLuint))realUseProg;
+    if (!orig_glDrawElements && realDrawEl) orig_glDrawElements = (void (*)(GLenum, GLsizei, GLenum, const void *))realDrawEl;
+    if (!orig_glDrawArrays && realDrawArr) orig_glDrawArrays = (void (*)(GLenum, GLint, GLsizei))realDrawArr;
+
+    int hitUse = 0, hitEl = 0, hitArr = 0;
+    const uint8_t *cmdPtr = (const uint8_t *)(mh + 1);
+    for (uint32_t i = 0; i < mh->ncmds; i++) {
+        const struct load_command *lc = (const struct load_command *)cmdPtr;
+        if (lc->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64 *seg = (const struct segment_command_64 *)cmdPtr;
+            if (strcmp(seg->segname, "__DATA") == 0 || strcmp(seg->segname, "__DATASTUB") == 0) {
+                vm_address_t segStart = (vm_address_t)((uintptr_t)slide + seg->vmaddr);
+                vm_address_t segEnd = segStart + (vm_size_t)seg->vmsize;
+                vm_address_t cur = segStart;
+                while (cur < segEnd) {
+                    vm_address_t regAddr = cur;
+                    vm_size_t regSize = 0;
+                    vm_region_basic_info_data_64_t info;
+                    mach_msg_type_number_t infoCnt = VM_REGION_BASIC_INFO_COUNT_64;
+                    mach_port_t objName = MACH_PORT_NULL;
+                    kern_return_t kr = vm_region_64(mach_task_self(), &regAddr, &regSize,
+                                                    VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &infoCnt, &objName);
+                    if (kr != KERN_SUCCESS || regSize == 0) break;
+                    if (regAddr >= segEnd) break;
+
+                    vm_address_t scanStart = regAddr > segStart ? regAddr : segStart;
+                    vm_address_t scanEnd = (regAddr + regSize) < segEnd ? (regAddr + regSize) : segEnd;
+                    if ((info.protection & (VM_PROT_READ | VM_PROT_WRITE)) == (VM_PROT_READ | VM_PROT_WRITE)) {
+                        for (uintptr_t p = (uintptr_t)scanStart; p + sizeof(void *) <= (uintptr_t)scanEnd; p += sizeof(void *)) {
+                            void **slot = (void **)p;
+                            void *val = *slot;
+                            if (val == NULL) continue;
+                            if (val == realUseProg && !slot_already_swapped(slot)) {
+                                *slot = (void *)hook_glUseProgram;
+                                if (gGotSwapCount < MAX_GOT_SWAPS) gGotSwaps[gGotSwapCount++] = (GotSwapRecord){ slot, val, NO };
+                                hitUse++;
+                            } else if (val == realDrawEl && !slot_already_swapped(slot)) {
+                                *slot = (void *)hook_glDrawElements;
+                                if (gGotSwapCount < MAX_GOT_SWAPS) gGotSwaps[gGotSwapCount++] = (GotSwapRecord){ slot, val, NO };
+                                hitEl++;
+                            } else if (val == realDrawArr && !slot_already_swapped(slot)) {
+                                *slot = (void *)hook_glDrawArrays;
+                                if (gGotSwapCount < MAX_GOT_SWAPS) gGotSwaps[gGotSwapCount++] = (GotSwapRecord){ slot, val, NO };
+                                hitArr++;
+                            }
+                        }
+                    }
+                    cur = regAddr + regSize;
+                }
+            }
+        }
+        cmdPtr += lc->cmdsize;
+    }
+
+    [self appendLog:[NSString stringWithFormat:@"[SCAN %s] useProg=%d drawEl=%d drawArr=%d",
+                     tag, hitUse, hitEl, hitArr]];
 }
 
 - (void)installRioGameSlots {
     if (self.glHooksActive) return;
-    uintptr_t base = [self findRioGameBase];
-    if (!base) {
+    const struct mach_header_64 *mh = NULL;
+    if (![self findRioGameHeader:&mh slide:NULL] || !mh) {
         [self appendLog:@"[GL] RioGame image not loaded at launch"];
         return;
     }
+    uintptr_t base = (uintptr_t)mh;
 
     int swapped = 0;
     void *dummyDlsym = NULL;
@@ -655,8 +743,9 @@ static void *hook_dlsym(void *handle, const char *symbol) {
     }
 
     self.glHooksActive = (swapped > 0);
-    [self appendLog:[NSString stringWithFormat:@"[GL] Bound %d RioGame slots (GOT+addend+dlsym) @ 0x%lx",
+    [self appendLog:[NSString stringWithFormat:@"[GL] Bound %d RioGame slots @ 0x%lx",
                      swapped, (unsigned long)base]];
+    [self scanRioGameWritableSegments:"init"];
 }
 
 - (void)installHooks {
@@ -679,7 +768,7 @@ static void *hook_dlsym(void *handle, const char *symbol) {
         });
     }
 
-    // 2. Bind RioGame dlsym + GL slots immediately at launch (before RioGame runs init/dlsym)
+    // 2. Bind RioGame slots + scan writable tables immediately at launch
     [self installRioGameSlots];
 
     // 3. EAGLContext presentRenderbuffer: frame boundary (pure ObjC table swap)
@@ -812,7 +901,7 @@ static void *hook_dlsym(void *handle, const char *symbol) {
         });
     }
 
-    [self appendLog:@"[canxelo] Ready (v8 Launch Bind + EAGL + Touch)"];
+    [self appendLog:@"[canxelo] Ready (v9 Scan + GOT + EAGL + Touch)"];
 }
 
 - (NSURL *)menuFileURL {
@@ -1071,6 +1160,9 @@ static void *hook_dlsym(void *handle, const char *symbol) {
             st.zoneStartPct  = MAX(0.20f, MIN(0.85f, [d[@"zoneStartPct"] floatValue]));
             self.state = st;
 
+            if (st.lockEnabled && st.lockMode == 2) {
+                [self scanRioGameWritableSegments:"lockOn"];
+            }
             if (!st.lockEnabled) {
                 @synchronized (self.lockedTouchAnchors) {
                     [self.lockedTouchAnchors removeAllObjects];
