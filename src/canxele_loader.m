@@ -210,13 +210,14 @@ static NSString * const kDefaultMenuHTML =
         dup2(fds[1], STDERR_FILENO);
         close(fds[1]);
         self.stderrPipeRead = fds[0];
+        int readFd = fds[0];
 
         dispatch_queue_t q = dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0);
-        dispatch_source_t src = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)fds[0], 0, q);
+        dispatch_source_t src = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)readFd, 0, q);
         __weak typeof(self) weakSelf = self;
         dispatch_source_set_event_handler(src, ^{
             char buf[1024];
-            ssize_t n = read(fds[0], buf, sizeof(buf) - 1);
+            ssize_t n = read(readFd, buf, sizeof(buf) - 1);
             if (n > 0) {
                 if (weakSelf.savedStderrFd >= 0) {
                     (void)write(weakSelf.savedStderrFd, buf, (size_t)n);
@@ -232,7 +233,7 @@ static NSString * const kDefaultMenuHTML =
             }
         });
         dispatch_source_set_cancel_handler(src, ^{
-            if (fds[0] >= 0) close(fds[0]);
+            if (readFd >= 0) close(readFd);
         });
         self.stderrSource = src;
         dispatch_resume(src);
