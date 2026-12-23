@@ -272,6 +272,27 @@ static NSString *safe_truncate(NSString *s, NSUInteger maxLen) {
     if (self.probesInstalled) return;
     self.probesInstalled = YES;
 
+    // 0. FIX NSURLErrorDomain Code=-3000 ("Cannot create file") under Lcsign/LiveContainer:
+    //    Background URLSession delegates temp file creation to out-of-process nsurlsessiond,
+    //    which fails sandbox/bundle validation under container signers. Swap to in-process defaultSessionConfiguration.
+    Class cfgCls = [NSURLSessionConfiguration class];
+    SEL bgWithIdSel = @selector(backgroundSessionConfigurationWithIdentifier:);
+    if (cfgCls && class_getClassMethod(cfgCls, bgWithIdSel)) {
+        install_table_swap(cfgCls, bgWithIdSel, YES, ^NSURLSessionConfiguration *(id selfCls, NSString *ident) {
+            [[CanxeleOverlayHost sharedHost] appendLog:
+                [NSString stringWithFormat:@"[FIX] BGSession(%@) -> defaultSessionConfiguration", ident ?: @"(nil)"]];
+            return [NSURLSessionConfiguration defaultSessionConfiguration];
+        });
+    }
+    SEL bgLegacySel = NSSelectorFromString(@"backgroundSessionConfiguration:");
+    if (cfgCls && class_getClassMethod(cfgCls, bgLegacySel)) {
+        install_table_swap(cfgCls, bgLegacySel, YES, ^NSURLSessionConfiguration *(id selfCls, NSString *ident) {
+            [[CanxeleOverlayHost sharedHost] appendLog:
+                [NSString stringWithFormat:@"[FIX] BGSessionLegacy(%@) -> defaultSessionConfiguration", ident ?: @"(nil)"]];
+            return [NSURLSessionConfiguration defaultSessionConfiguration];
+        });
+    }
+
     // 1. Probe FLTFirebaseCrashlyticsPlugin handleMethodCall:result:
     //    Captures Flutter CrashlyticsTalkerObserver / Dio / ResourcesManager / fileListFetchError!
     Class fltCrashCls = objc_getClass("FLTFirebaseCrashlyticsPlugin");
@@ -284,9 +305,9 @@ static NSString *safe_truncate(NSString *s, NSUInteger maxLen) {
                 SEL aSel = NSSelectorFromString(@"arguments");
                 NSString *mName = [call respondsToSelector:mSel] ? ((id (*)(id, SEL))objc_msgSend)(call, mSel) : @"?";
                 id args = [call respondsToSelector:aSel] ? ((id (*)(id, SEL))objc_msgSend)(call, aSel) : nil;
-                if ([mName containsString:@"recordError"] || [mName containsString:@"log"]) {
+                if ([mName containsString:@"recordError"]) {
                     [[CanxeleOverlayHost sharedHost] appendLog:
-                        [NSString stringWithFormat:@"[FLUTTER-ERR] %@ -> %@", mName, safe_truncate([args description], 420)]];
+                        [NSString stringWithFormat:@"[FLUTTER-ERR] %@ -> %@", mName, safe_truncate([args description], 460)]];
                 }
             } @catch (__unused NSException *e) {}
             if (orig) {
@@ -432,6 +453,15 @@ static NSString *safe_truncate(NSString *s, NSUInteger maxLen) {
 }
 
 - (void)startDiagnosticProbe {
+    // Ensure NSTemporaryDirectory() exists for in-process URLSession downloads
+    NSString *tmpDir = NSTemporaryDirectory();
+    if (tmpDir.length > 0) {
+        [[NSFileManager defaultManager] createDirectoryAtPath:tmpDir
+                                  withIntermediateDirectories:YES
+                                                   attributes:nil
+                                                        error:nil];
+    }
+
     // Reset debug log file for clean per-launch capture
     NSURL *dir = [self canxeloDirURL];
     if (dir) {
