@@ -1,0 +1,50 @@
+# C:\Users\xin chao\.gemini\antigravity\scratch\canxele_riorise\.github\workflows\build.yml
+name: Build canxele_loader.dylib (iOS arm64)
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-dylib:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Compile arm64 iOS dylib (minOS 15.6, zero jailbreak deps)
+        run: |
+          set -euo pipefail
+          SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
+          mkdir -p dist
+          xcrun --sdk iphoneos clang \
+            -arch arm64 \
+            -isysroot "$SDK_PATH" \
+            -miphoneos-version-min=15.6 \
+            -dynamiclib \
+            -fobjc-arc \
+            -O2 \
+            -install_name @rpath/canxele_loader.dylib \
+            -framework Foundation \
+            -framework UIKit \
+            -framework WebKit \
+            -o dist/canxele_loader.dylib \
+            src/canxele_loader.m
+
+      - name: Verify architecture and dependencies
+        run: |
+          set -euo pipefail
+          lipo -info dist/canxele_loader.dylib
+          otool -L dist/canxele_loader.dylib
+          # Fail build if any non-system / jailbreak dependency leaked in
+          if otool -L dist/canxele_loader.dylib | grep -E "/Library/|Substrate|ElleKit"; then
+            echo "ERROR: Unexpected jailbreak dependency detected!"
+            exit 1
+          fi
+
+      - name: Upload canxele_loader.dylib artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: canxele_loader-ios-arm64
+          path: dist/canxele_loader.dylib
