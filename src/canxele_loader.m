@@ -30,7 +30,7 @@
 static NSString * const kBrandName          = @"canxelo";
 static NSString * const kDirName            = @"canxelo";
 static NSString * const kMenuFileName       = @"menu.html";
-static NSString * const kMenuVersionMarker  = @"<!-- canxelo-v18 -->";
+static NSString * const kMenuVersionMarker  = @"<!-- canxelo-v19 -->";
 static const NSTimeInterval kAttachDelaySec = 2.0;
 static const CGFloat kToggleWidth           = 88.0;
 static const CGFloat kToggleHeight          = 34.0;
@@ -53,14 +53,19 @@ typedef struct {
 // RioRise main binary __DATA_CONST GOT slot for RioGame._touchEvent (4.18.4 / 2.12.3)
 static const uintptr_t kRioRise_touchEvent_GOT_RVA = 0x8e9fd8;
 
-// Verified RioGame.framework/RioGame (4.18.4 / 2.12.3) CGame / CEntity / GPS-Marker RVAs
-static const uintptr_t kRioGame_CGameGuard_RVA     = 0xc62188;
-static const uintptr_t kRioGame_CGameInstance_RVA  = 0xc61f18; // CPlayerPed* at +0x1a8
-static const uintptr_t kRioGame_PedIsInVehicle_RVA = 0x4ea6c0;
-static const uintptr_t kRioGame_PedGetVehicle_RVA  = 0x4f06e0;
-static const uintptr_t kRioGame_EntityTeleport_RVA = 0x4f4714;
-static const uintptr_t kRioGame_GpsDestPos_RVA     = 0x1468d58; // Active Quest/Checkpoint/Map-Marker CVector
-static const uintptr_t kRioGame_RadarGpsPos_RVA    = 0xd59be8;  // Secondary radar_gps CVector
+// Verified RioGame.framework/RioGame (4.18.4 / 2.12.3) CGame / GPS / Flutter-RPC RVAs
+static const uintptr_t kRioGame_CGameGuard_RVA      = 0xc62188;
+static const uintptr_t kRioGame_CGameInstance_RVA   = 0xc61f18; // CPlayerPed* at +0x1a8
+static const uintptr_t kRioGame_PedIsInVehicle_RVA  = 0x4ea6c0;
+static const uintptr_t kRioGame_PedGetVehicle_RVA   = 0x4f06e0;
+static const uintptr_t kRioGame_RunClientMethod_RVA = 0x15e9e4; // void RunClientMethod(const char *json)
+static const uintptr_t kRioGame_DartPostCObject_RVA = 0x1e57d58; // Writable __DATA ptr set by Dart_InitializeApiDL
+static const uintptr_t kRioGame_GpsDestPos_RVA      = 0x1468d58; // Active Quest/Checkpoint/Map-Marker CVector
+static const uintptr_t kRioGame_RadarGps1Flag_RVA   = 0xd8aa50;
+static const uintptr_t kRioGame_RadarGps1Pos_RVA    = 0xd59bb0;
+static const uintptr_t kRioGame_RadarGps2Flag_RVA   = 0xd8aa51;
+static const uintptr_t kRioGame_RadarGpsPos_RVA     = 0xd59be8;  // Secondary radar_gps CVector
+static const uintptr_t kRioGame_RadarMarkPos_RVA    = 0x2861730; // radar_mark CVector
 
 // Verified LC_DYLD_CHAINED_FIXUPS (ptr_fmt=2, imports_format=3) bind slots in RioGame.framework/RioGame (4.18.4 / 2.12.3)
 static const RioSlotSpec kRioDlsymSlots[] = {
@@ -109,13 +114,13 @@ typedef struct {
     BOOL espHead;
     BOOL espDist;
     float espMaxDist;      // 30 .. 150 m
-    // View, Speed & Teleport
+    // View, Speed & Auto-Farm
     BOOL wideFovEnabled;
     float wideFovScale;    // 1.00 .. 1.60
     BOOL speedEnabled;
     float speedScale;      // 0.50 .. 2.50
-    BOOL tpSmooth;         // Stepped anti-kick glide vs instant jump
-    float tpStepDist;      // 6 .. 30 m per step
+    BOOL farmAutoInteract; // Auto-send actionLabel:click on prompt
+    float farmWaitSec;     // 2.0 .. 15.0 s wait at A (ore)
 } CanxeloState;
 
 typedef struct {
@@ -202,28 +207,22 @@ static NSString * const kDefaultMenuHTML =
 @"    <div class='row'><span class='lbl'>Tầm quét ESP</span><input type='range' id='espMaxDist' min='30' max='150' step='10' value='120' oninput='sync()'><span class='val' id='v_espMaxDist'>120m</span></div>"
 @"  </div>"
 @"  <div class='pane' id='p2'>"
-@"    <div class='sec'>TELE NHIỆM VỤ / ĐÀO ĐÁ / GPS</div>"
+@"    <div class='sec'>AUTO FARM ĐÀO ĐÁ (ĐI BỘ 100% — KHÔNG KICK)</div>"
 @"    <div class='row' style='flex-direction:column;align-items:stretch;gap:4px;'>"
-@"      <span class='lbl' id='tpInfo' style='font-size:11px;color:#93c5fd;'>Đang đọc tọa độ...</span>"
+@"      <span class='lbl' id='farmInfo' style='font-size:11px;color:#93c5fd;'>Đang đọc tọa độ...</span>"
 @"      <div class='btnrow'>"
-@"        <button class='btn warn' onclick='cmd(\"tpQuest\")'>Tele Nhiệm vụ / GPS</button>"
-@"        <button class='btn' style='flex:0 0 74px;' onclick='cmd(\"tpStop\")'>Dừng</button>"
-@"        <button class='btn' style='flex:0 0 58px;' onclick='cmd(\"refreshTp\")'>Quét</button>"
+@"        <button class='btn' onclick='cmd(\"saveFarmA\")'>Lưu A (Bãi đá)</button>"
+@"        <button class='btn' onclick='cmd(\"saveFarmB\")'>Lưu B (Kho trả)</button>"
+@"        <button class='btn' style='flex:0 0 54px;' onclick='cmd(\"refreshFarm\")'>Quét</button>"
+@"      </div>"
+@"      <div class='btnrow'>"
+@"        <button class='btn warn' onclick='cmd(\"startFarmAB\")'>Chạy Farm A&lt;-&gt;B</button>"
+@"        <button class='btn' onclick='cmd(\"walkQuest\")'>Đi tới NV/GPS</button>"
+@"        <button class='btn' style='flex:0 0 64px;' onclick='cmd(\"stopFarm\")'>Dừng</button>"
 @"      </div>"
 @"    </div>"
-@"    <div class='row'><span class='lbl'>Lướt từng bước (Chống giật/kick)</span><label class='sw'><input type='checkbox' id='tpSmooth' checked onchange='sync()'><span class='sl'></span></label></div>"
-@"    <div class='row'><span class='lbl'>Khoảng cách mỗi bước</span><input type='range' id='tpStepDist' min='6' max='30' step='2' value='12' oninput='sync()'><span class='val' id='v_tpStepDist'>12m</span></div>"
-@"    <div class='row' style='flex-direction:column;align-items:stretch;gap:5px;'>"
-@"      <span class='lbl' style='font-size:11px;color:#cbd5e1;'>Vị trí tự lưu (Ví dụ: 1 = Bãi đá, 2 = Trả quặng)</span>"
-@"      <div class='btnrow'>"
-@"        <button class='btn' onclick='cmd(\"savePos1\")'>Lưu 1</button>"
-@"        <button class='btn warn' onclick='cmd(\"tpPos1\")'>Tele 1</button>"
-@"        <button class='btn' onclick='cmd(\"savePos2\")'>Lưu 2</button>"
-@"        <button class='btn warn' onclick='cmd(\"tpPos2\")'>Tele 2</button>"
-@"        <button class='btn' onclick='cmd(\"savePos3\")'>Lưu 3</button>"
-@"        <button class='btn warn' onclick='cmd(\"tpPos3\")'>Tele 3</button>"
-@"      </div>"
-@"    </div>"
+@"    <div class='row'><span class='lbl'>Tự bấm Tương tác (actionLabel)</span><label class='sw'><input type='checkbox' id='farmAutoInteract' checked onchange='sync()'><span class='sl'></span></label></div>"
+@"    <div class='row'><span class='lbl'>Chờ đào tại A (giây)</span><input type='range' id='farmWaitSec' min='2' max='15' step='1' value='6' oninput='sync()'><span class='val' id='v_farmWaitSec'>6s</span></div>"
 @"    <div class='sec'>TỐC ĐỘ DI CHUYỂN (SPEED)</div>"
 @"    <div class='row'><span class='lbl'>Bật chỉnh tốc độ di chuyển</span><label class='sw'><input type='checkbox' id='speedEnabled' onchange='sync()'><span class='sl'></span></label></div>"
 @"    <div class='row'><span class='lbl'>Tốc độ di chuyển</span><input type='range' id='speedScale' min='50' max='250' step='5' value='130' oninput='sync()'><span class='val' id='v_speedScale'>1.30x</span></div>"
@@ -242,7 +241,7 @@ static NSString * const kDefaultMenuHTML =
 @"  </div>"
 @"</div>"
 @"<script>"
-@"function setTab(i,el){document.querySelectorAll('.tab').forEach(b=>b.classList.remove('active'));el.classList.add('active');document.querySelectorAll('.pane').forEach((p,idx)=>p.classList.toggle('active',idx===i));if(i===2)cmd('refreshTp');if(i===3)cmd('refreshLog');}"
+@"function setTab(i,el){document.querySelectorAll('.tab').forEach(b=>b.classList.remove('active'));el.classList.add('active');document.querySelectorAll('.pane').forEach((p,idx)=>p.classList.toggle('active',idx===i));if(i===2)cmd('refreshFarm');if(i===3)cmd('refreshLog');}"
 @"function onToggleFire(){if(g('aimFireEnabled').checked){g('aimLockEnabled').checked=false;}sync();}"
 @"function onToggleLock(){if(g('aimLockEnabled').checked){g('aimFireEnabled').checked=false;}sync();}"
 @"function sync(){"
@@ -252,14 +251,14 @@ static NSString * const kDefaultMenuHTML =
 @"  const emd=parseInt(g('espMaxDist').value,10);"
 @"  const spd=parseInt(g('speedScale').value,10)/100.0;"
 @"  const wf=parseInt(g('wideFovScale').value,10)/100.0;"
-@"  const tsd=parseInt(g('tpStepDist').value,10);"
+@"  const fws=parseInt(g('farmWaitSec').value,10);"
 @"  g('v_fovRadius').textContent=fov+'px';"
 @"  g('v_aimSpeed').textContent=sp+'%';"
 @"  g('v_minDist').textContent=md.toFixed(1)+'m';"
 @"  g('v_espMaxDist').textContent=emd+'m';"
 @"  g('v_speedScale').textContent=spd.toFixed(2)+'x';"
 @"  g('v_wideFovScale').textContent=wf.toFixed(2)+'x';"
-@"  g('v_tpStepDist').textContent=tsd+'m';"
+@"  g('v_farmWaitSec').textContent=fws+'s';"
 @"  const s={"
 @"    aimFireEnabled:g('aimFireEnabled').checked,aimLockEnabled:g('aimLockEnabled').checked,"
 @"    showQuickBtn:g('showQuickBtn').checked,aimHeightZ:parseFloat(g('aimHeight').value),"
@@ -269,14 +268,14 @@ static NSString * const kDefaultMenuHTML =
 @"    espHead:g('espHead').checked,espDist:g('espDist').checked,espMaxDist:emd,"
 @"    speedEnabled:g('speedEnabled').checked,speedScale:spd,"
 @"    wideFovEnabled:g('wideFovEnabled').checked,wideFovScale:wf,"
-@"    tpSmooth:g('tpSmooth').checked,tpStepDist:tsd"
+@"    farmAutoInteract:g('farmAutoInteract').checked,farmWaitSec:fws"
 @"  };"
 @"  if(window.webkit&&webkit.messageHandlers.canxeloBridge){webkit.messageHandlers.canxeloBridge.postMessage({type:'state',data:s});}"
 @"}"
 @"function cmd(name){if(window.webkit&&webkit.messageHandlers.canxeloBridge){webkit.messageHandlers.canxeloBridge.postMessage({type:'cmd',name:name});}}"
 @"function g(id){return document.getElementById(id);}"
 @"window.setCanxeloLockState=function(fireOn,lockOn){if(g('aimFireEnabled'))g('aimFireEnabled').checked=!!fireOn;if(g('aimLockEnabled'))g('aimLockEnabled').checked=!!lockOn;};"
-@"window.setCanxeloTpInfo=function(txt){const e=g('tpInfo');if(e)e.textContent=txt;};"
+@"window.setCanxeloFarmInfo=function(txt){const e=g('farmInfo');if(e)e.textContent=txt;};"
 @"window.setCanxeloLog=function(txt){const b=g('logbox');b.textContent=txt||'(trống)';b.scrollTop=b.scrollHeight;};"
 @"window.onCanxeloCopied=function(){const c=g('copyBtn');c.textContent='Đã Copy!';setTimeout(()=>{c.textContent='Copy Log';},1200);};"
 @"sync();"
@@ -548,6 +547,7 @@ static RioWidgetBtn gSprintBtn      = { 577.85f / 640.0f, 363.0f / 448.0f, 0.090
 static RioWidgetBtn gEnterCarBtn    = { 530.90f / 640.0f, 220.7f / 448.0f, 0.065f, YES }; // WIDGET_POSITION_ENTER_CAR
 static RioWidgetBtn gReplayBtn      = { 566.05f / 640.0f, 239.0f / 448.0f, 0.065f, YES }; // WIDGET_POSITION_REPLAY
 static RioWidgetBtn gSaveNotifBtn   = { 588.05f / 640.0f, 288.0f / 448.0f, 0.065f, YES }; // WIDGET_POSITION_SAVE_NOTIFICATION
+static RioWidgetBtn gPedMoveBtn     = { 123.95f / 640.0f, 348.0f / 448.0f, 0.115f, YES }; // WIDGET_POSITION_PED_MOVE
 
 // Live user touch slots & strict start-position Fire-widget hit test
 static BOOL gRealP0Down        = NO;
@@ -632,10 +632,56 @@ static void aim_finger_release(void) {
     release_aim_slot_raw();
 }
 
+static BOOL gJoyActive        = NO;
+static int32_t gJoyCurX       = 0;
+static int32_t gJoyCurY       = 0;
+
+static void joy_finger_release(void) {
+    if (!gJoyActive || !orig_touchEvent) return;
+    int32_t p1x = gRealP1Down ? gRealP1X : 0;
+    int32_t p1y = gRealP1Down ? gRealP1Y : 0;
+    orig_touchEvent(kNVTouchUp, 0, gJoyCurX, gJoyCurY, p1x, p1y, 0, 0);
+    gJoyActive = NO;
+}
+
+static void joy_finger_steer(float dirRight, float dirFwd) {
+    if (!orig_touchEvent || gRealP0Down || gAimFingerActive) {
+        joy_finger_release();
+        return;
+    }
+    float mag = hypotf(dirRight, dirFwd);
+    if (mag < 0.01f) {
+        joy_finger_release();
+        return;
+    }
+    if (mag > 1.0f) {
+        dirRight /= mag;
+        dirFwd   /= mag;
+    }
+    float sc = gScreenScale > 0.5f ? gScreenScale : 3.0f;
+    float w  = gScreenW > 100.0f ? gScreenW : 852.0f;
+    float h  = gScreenH > 100.0f ? gScreenH : 393.0f;
+    float cx = gPedMoveBtn.nx * w * sc;
+    float cy = gPedMoveBtn.ny * h * sc;
+    float rad = gPedMoveBtn.radiusScaleH * h * sc;
+    int32_t tx = (int32_t)lroundf(cx + dirRight * rad);
+    int32_t ty = (int32_t)lroundf(cy - dirFwd * rad);
+    int32_t p1x = gRealP1Down ? gRealP1X : 0;
+    int32_t p1y = gRealP1Down ? gRealP1Y : 0;
+    if (!gJoyActive) {
+        orig_touchEvent(kNVTouchDown, 0, (int32_t)lroundf(cx), (int32_t)lroundf(cy), p1x, p1y, 0, 0);
+        gJoyActive = YES;
+    }
+    gJoyCurX = tx;
+    gJoyCurY = ty;
+    orig_touchEvent(kNVTouchMove, 0, tx, ty, p1x, p1y, 0, 0);
+}
+
 static void hook_touchEvent(int32_t w0, int32_t w1, int32_t w2, int32_t w3,
                             int32_t w4, int32_t w5, int32_t w6, int32_t w7) {
-    if (w1 == 0 && w0 == kNVTouchDown && gAimFingerActive && gAimFingerSlot == 0) {
-        release_aim_slot_raw();
+    if (w1 == 0 && w0 == kNVTouchDown) {
+        if (gAimFingerActive && gAimFingerSlot == 0) release_aim_slot_raw();
+        if (gJoyActive) joy_finger_release();
     }
 
     if (w1 == 0) {
@@ -954,20 +1000,48 @@ static void collect_skinned_target(const ProgUniformInfo *info, const GLfloat pr
 }
 
 // ============================================================================
-// Game-Thread Safe Quest / Mining / GPS Teleport Engine (RioGame 4.18.4 / 2.12.3)
+// RioGame State, Camera Basis, All-4 GPS Readers & Dart RPC Observer (4.18.4)
 // ============================================================================
 static uintptr_t gRioGameBase = 0;
-static os_unfair_lock gTpLock = OS_UNFAIR_LOCK_INIT;
-static volatile BOOL gTpActive = NO;
-static float gTpDstX = 0.0f, gTpDstY = 0.0f, gTpDstZ = 0.0f;
-static BOOL gTpSmoothMode = YES;
-static float gTpStepMeters = 12.0f;
-static CFTimeInterval gTpLastStepTime = 0.0;
-static int gTpStepsDone = 0;
+
+static volatile BOOL gNeedCamBasis   = NO;
+static volatile BOOL gCamBasisValid  = NO;
+static volatile float gCamRightX     = 1.0f;
+static volatile float gCamRightY     = 0.0f;
+static volatile float gCamFwdX       = 0.0f;
+static volatile float gCamFwdY       = 1.0f;
+static volatile uint64_t gGlFrameSeq = 0;
+static volatile uint64_t gCamBasisSeq = 0;
+
+typedef struct {
+    int32_t type;
+    int32_t _pad;
+    union {
+        bool as_bool;
+        int32_t as_int32;
+        int64_t as_int64;
+        double as_double;
+        const char *as_string;
+    } value;
+} CanxeloDartCObject;
+
+typedef bool (*DartPostCObjectFn)(int64_t port_id, CanxeloDartCObject *message);
+static DartPostCObjectFn orig_DartPostCObject = NULL;
+static BOOL gDartHookInstalled = NO;
+static volatile BOOL gActionLabelVisible = NO;
+static volatile CFTimeInterval gMinedOreTime = 0.0;
+static CFTimeInterval gLastInteractClickTime = 0.0;
+static CFTimeInterval gLastRpcLogTime = 0.0;
+static char gLastActionBtnType[64] = {0};
 
 static BOOL rio_ptr_valid(const void *p) {
     uintptr_t v = (uintptr_t)p;
     return (v > 0x100000000ULL && v < 0x800000000000ULL && (v & 0x7ULL) == 0);
+}
+
+static BOOL rio_str_ptr_valid(const char *p) {
+    uintptr_t v = (uintptr_t)p;
+    return (v > 0x100000000ULL && v < 0x800000000000ULL);
 }
 
 static BOOL rio_vec_valid(float x, float y, float z) {
@@ -1024,82 +1098,106 @@ static BOOL rio_read_entity_pos(void *sampEntity, float *outX, float *outY, floa
     return YES;
 }
 
-static BOOL rio_read_quest_gps(float *outX, float *outY, float *outZ) {
+static BOOL rio_read_quest_gps_detailed(float *outX, float *outY, float *outZ, int *outSlot) {
     if (!gRioGameBase) return NO;
-    const uintptr_t addrs[2] = {
+    const uintptr_t addrs[4] = {
         gRioGameBase + kRioGame_GpsDestPos_RVA,
-        gRioGameBase + kRioGame_RadarGpsPos_RVA
+        gRioGameBase + kRioGame_RadarGps1Pos_RVA,
+        gRioGameBase + kRioGame_RadarGpsPos_RVA,
+        gRioGameBase + kRioGame_RadarMarkPos_RVA
     };
-    for (int i = 0; i < 2; i++) {
+    uint8_t flag1 = *(const uint8_t *)(gRioGameBase + kRioGame_RadarGps1Flag_RVA);
+    uint8_t flag2 = *(const uint8_t *)(gRioGameBase + kRioGame_RadarGps2Flag_RVA);
+    for (int i = 0; i < 4; i++) {
+        if (i == 1 && flag1 == 0) continue;
+        if (i == 2 && flag2 == 0) continue;
         const float *v = (const float *)addrs[i];
         float x = v[0], y = v[1], z = v[2];
         if (rio_vec_valid(x, y, z) && (fabsf(x) > 1.0f || fabsf(y) > 1.0f)) {
             if (outX) *outX = x;
             if (outY) *outY = y;
             if (outZ) *outZ = z;
+            if (outSlot) *outSlot = i;
             return YES;
         }
     }
     return NO;
 }
 
-static void process_pending_teleport_on_game_thread(void) {
-    if (!gTpActive || !gRioGameBase) return;
+static BOOL rio_read_quest_gps(float *outX, float *outY, float *outZ) {
+    return rio_read_quest_gps_detailed(outX, outY, outZ, NULL);
+}
 
-    os_unfair_lock_lock(&gTpLock);
-    BOOL active = gTpActive;
-    float dstX = gTpDstX, dstY = gTpDstY, dstZ = gTpDstZ;
-    BOOL smooth = gTpSmoothMode;
-    float stepM = gTpStepMeters;
-    CFTimeInterval lastT = gTpLastStepTime;
-    int doneSteps = gTpStepsDone;
-    os_unfair_lock_unlock(&gTpLock);
+static bool hook_DartPostCObject(int64_t port_id, CanxeloDartCObject *msg) {
+    if (msg && msg->type == 5 && rio_str_ptr_valid(msg->value.as_string)) {
+        const char *s = msg->value.as_string;
+        if (s[0] != '\0') {
+            if (strstr(s, "actionLabel:show")) {
+                gActionLabelVisible = YES;
+            } else if (strstr(s, "actionLabel:hide")) {
+                gActionLabelVisible = NO;
+            } else if (strstr(s, "actionButton:setType")) {
+                strlcpy(gLastActionBtnType, s, sizeof(gLastActionBtnType));
+            }
+            if (strstr(s, "khai th") || strstr(s, "mined ore") || strstr(s, "qu\xe1\xba\xb7ng")) {
+                gMinedOreTime = CACurrentMediaTime();
+            }
+            BOOL noisy = (strstr(s, "ping:update") || strstr(s, "serverTime:update") ||
+                          strstr(s, "speedometer:") || strstr(s, "questWidget:updateDistance"));
+            if (!noisy) {
+                CFTimeInterval now = CACurrentMediaTime();
+                if ((now - gLastRpcLogTime) >= 0.15) {
+                    gLastRpcLogTime = now;
+                    char buf[160];
+                    strlcpy(buf, s, sizeof(buf));
+                    NSString *line = [NSString stringWithFormat:@"[RPC] %s", buf];
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        [[CanxeloHost sharedHost] appendLog:line];
+                    });
+                }
+            }
+        }
+    }
+    return orig_DartPostCObject ? orig_DartPostCObject(port_id, msg) : false;
+}
 
-    if (!active) return;
+static void rio_trigger_action_label_click(void) {
+    if (!gRioGameBase) return;
     CFTimeInterval now = CACurrentMediaTime();
-    if (smooth && lastT > 0.0 && (now - lastT) < 0.14) return;
+    if ((now - gLastInteractClickTime) < 1.2) return;
+    gLastInteractClickTime = now;
+    typedef void (*RunClientMethodFn)(const char *);
+    RunClientMethodFn fn = (RunClientMethodFn)(gRioGameBase + kRioGame_RunClientMethod_RVA);
+    fn("{\"method\":\"actionLabel:click\",\"args\":[]}");
+    [[CanxeloHost sharedHost] appendLog:@"[FARM] Sent actionLabel:click"];
+}
 
-    BOOL inVeh = NO;
-    void *entity = rio_get_active_entity(&inVeh);
-    float curX = 0.0f, curY = 0.0f, curZ = 0.0f;
-    if (!entity || !rio_read_entity_pos(entity, &curX, &curY, &curZ)) {
-        os_unfair_lock_lock(&gTpLock);
-        gTpActive = NO;
-        os_unfair_lock_unlock(&gTpLock);
+static void capture_camera_basis_if_needed(const ProgUniformInfo *info, const GLfloat proj[16]) {
+    if (!gNeedCamBasis || !info || info->locView < 0) return;
+    if (fabsf(proj[15]) >= 0.01f || fabsf(proj[11]) <= 0.5f ||
+        fabsf(proj[0]) <= 0.05f || fabsf(proj[5]) <= 0.05f) {
         return;
     }
-
-    float targetZ = (fabsf(dstZ) < 0.05f) ? (curZ + 1.0f) : (dstZ + (inVeh ? 1.2f : 0.7f));
-    float dx = dstX - curX;
-    float dy = dstY - curY;
-    float dz = targetZ - curZ;
-    float rem = sqrtf(dx * dx + dy * dy + dz * dz);
-
-    typedef void (*EntityTeleportFn)(void *, float, float, float);
-    EntityTeleportFn tpFn = (EntityTeleportFn)(gRioGameBase + kRioGame_EntityTeleport_RVA);
-
-    if (!smooth || rem <= stepM || doneSteps >= 120) {
-        tpFn(entity, dstX, dstY, targetZ);
-        os_unfair_lock_lock(&gTpLock);
-        gTpActive = NO;
-        os_unfair_lock_unlock(&gTpLock);
-        [[CanxeloHost sharedHost] appendLog:[NSString stringWithFormat:@"[TP] Done -> (%.1f, %.1f, %.1f)%s",
-                                             dstX, dstY, targetZ, inVeh ? " [veh]" : ""]];
-    } else {
-        float ratio = stepM / rem;
-        float nx = curX + dx * ratio;
-        float ny = curY + dy * ratio;
-        float nz = curZ + dz * ratio + 0.35f;
-        tpFn(entity, nx, ny, nz);
-        os_unfair_lock_lock(&gTpLock);
-        gTpLastStepTime = now;
-        gTpStepsDone = doneSteps + 1;
-        os_unfair_lock_unlock(&gTpLock);
+    if (gCamBasisValid && gCamBasisSeq == gGlFrameSeq) return;
+    GLfloat view[16] = {0};
+    glGetUniformfv(gCurrentProgram, info->locView, view);
+    float fwdSign = (proj[11] < 0.0f) ? -1.0f : 1.0f;
+    float rx = view[0], ry = view[4];
+    float rLen = hypotf(rx, ry);
+    float fx = view[2] * fwdSign, fy = view[6] * fwdSign;
+    float fLen = hypotf(fx, fy);
+    if (rLen > 0.05f && fLen > 0.05f) {
+        gCamRightX = rx / rLen;
+        gCamRightY = ry / rLen;
+        gCamFwdX   = fx / fLen;
+        gCamFwdY   = fy / fLen;
+        gCamBasisValid = YES;
+        gCamBasisSeq   = gGlFrameSeq;
     }
 }
 
 static void on_gl_frame_present(void) {
-    process_pending_teleport_on_game_thread();
+    gGlFrameSeq++;
     if (!gCollectTargets) return;
     os_unfair_lock_lock(&gTargetLock);
     gPublishedCount = gPendingCount;
@@ -1119,13 +1217,14 @@ static void hook_glUseProgram(GLuint program) {
 
 static void hook_glDrawElements(GLenum mode, GLsizei count, GLenum type, const void *indices) {
     gDrawElCalls++;
-    BOOL needHook = (gCurrentProgram != 0 && (gWideFovEnabled || (gCollectTargets && count >= 12)));
+    BOOL needHook = (gCurrentProgram != 0 && (gWideFovEnabled || gNeedCamBasis || (gCollectTargets && count >= 12)));
     const ProgUniformInfo *info = needHook ? inspect_and_cache_program(gCurrentProgram) : NULL;
     GLfloat savedProj[16] = {0}, activeProj[16] = {0};
     BOOL modifiedProj = NO;
 
-    if (info && info->locProj >= 0 && (gWideFovEnabled || (gCollectTargets && info->locBones0 >= 0))) {
+    if (info && info->locProj >= 0 && (gWideFovEnabled || gNeedCamBasis || (gCollectTargets && info->locBones0 >= 0))) {
         modifiedProj = begin_draw_wide_fov(info, savedProj, activeProj);
+        capture_camera_basis_if_needed(info, activeProj);
     }
     if (orig_glDrawElements) orig_glDrawElements(mode, count, type, indices);
     if (modifiedProj) glUniformMatrix4fv(info->locProj, 1, GL_FALSE, savedProj);
@@ -1136,13 +1235,14 @@ static void hook_glDrawElements(GLenum mode, GLsizei count, GLenum type, const v
 
 static void hook_glDrawArrays(GLenum mode, GLint first, GLsizei count) {
     gDrawArrCalls++;
-    BOOL needHook = (gCurrentProgram != 0 && (gWideFovEnabled || (gCollectTargets && count >= 12)));
+    BOOL needHook = (gCurrentProgram != 0 && (gWideFovEnabled || gNeedCamBasis || (gCollectTargets && count >= 12)));
     const ProgUniformInfo *info = needHook ? inspect_and_cache_program(gCurrentProgram) : NULL;
     GLfloat savedProj[16] = {0}, activeProj[16] = {0};
     BOOL modifiedProj = NO;
 
-    if (info && info->locProj >= 0 && (gWideFovEnabled || (gCollectTargets && info->locBones0 >= 0))) {
+    if (info && info->locProj >= 0 && (gWideFovEnabled || gNeedCamBasis || (gCollectTargets && info->locBones0 >= 0))) {
         modifiedProj = begin_draw_wide_fov(info, savedProj, activeProj);
+        capture_camera_basis_if_needed(info, activeProj);
     }
     if (orig_glDrawArrays) orig_glDrawArrays(mode, first, count);
     if (modifiedProj) glUniformMatrix4fv(info->locProj, 1, GL_FALSE, savedProj);
@@ -1211,6 +1311,21 @@ static void *hook_dlsym(void *handle, const char *symbol) {
 @property (nonatomic, assign) float selfWZ;
 @property (nonatomic, assign) NSInteger selfMissedFrames;
 @property (nonatomic, assign) CFTimeInterval hitFlashUntil;
+@property (nonatomic, assign) int farmMode; // 0=Off, 1=WalkGps, 2=LoopAB
+@property (nonatomic, assign) int farmStage; // 0=WalkA, 1=MineA, 2=WalkB, 3=DeliverB
+@property (nonatomic, assign) int farmCycles;
+@property (nonatomic, assign) float farmDstX;
+@property (nonatomic, assign) float farmDstY;
+@property (nonatomic, assign) float farmDstZ;
+@property (nonatomic, assign) CFTimeInterval farmStageEnterTime;
+@property (nonatomic, assign) CFTimeInterval farmMinedBaseline;
+@property (nonatomic, assign) BOOL farmClickedAtStage;
+@property (nonatomic, assign) CFTimeInterval farmStuckCheckTime;
+@property (nonatomic, assign) float farmStuckRefX;
+@property (nonatomic, assign) float farmStuckRefY;
+@property (nonatomic, assign) CFTimeInterval farmStrafeUntil;
+@property (nonatomic, assign) int farmStrafeDir;
+@property (nonatomic, assign) CFTimeInterval farmLastUiPush;
 @end
 
 @implementation CanxeloHost
@@ -1245,10 +1360,10 @@ static void *hook_dlsym(void *handle, const char *symbol) {
         _state.espMaxDist     = 120.0f;
         _state.wideFovEnabled = NO;
         _state.wideFovScale   = 1.25f;
-        _state.speedEnabled   = NO;
-        _state.speedScale     = 1.30f;
-        _state.tpSmooth       = YES;
-        _state.tpStepDist     = 12.0f;
+        _state.speedEnabled     = NO;
+        _state.speedScale       = 1.30f;
+        _state.farmAutoInteract = YES;
+        _state.farmWaitSec      = 6.0f;
     }
     return self;
 }
@@ -1441,7 +1556,7 @@ static void *hook_dlsym(void *handle, const char *symbol) {
         });
     }
 
-    [self appendLog:@"[canxelo] Ready (v18 GL-Synced PD Aim + Quest/Mining Tele + 3D Self-Lock)"];
+    [self appendLog:@"[canxelo] Ready (v19 Zero-Kick Auto-Walk Farm + Dart RPC Observer + PD Aim)"];
 }
 
 - (NSURL *)menuFileURL {
@@ -1533,6 +1648,9 @@ static void add_hitmarker_x(CGMutablePathRef path, CGFloat cx, CGFloat cy, CGFlo
     gAimHeightZ     = self.state.aimHeightZ;
     gSpeedEnabled   = self.state.speedEnabled;
     gSpeedScale     = self.state.speedScale;
+
+    [self installDartObserverIfNeeded];
+    [self farmTick];
 
     BOOL fireOn  = self.state.aimFireEnabled;
     BOOL lockOn  = self.state.aimLockEnabled;
@@ -2243,6 +2361,8 @@ static void add_hitmarker_x(CGMutablePathRef path, CGFloat cx, CGFloat cy, CGFlo
             gReplayBtn.nx = nx; gReplayBtn.ny = ny;
         } else if ([ln containsString:@"WIDGET_POSITION_SAVE_NOTIFICATION"]) {
             gSaveNotifBtn.nx = nx; gSaveNotifBtn.ny = ny;
+        } else if ([ln containsString:@"WIDGET_POSITION_PED_MOVE"]) {
+            gPedMoveBtn.nx = nx; gPedMoveBtn.ny = ny;
         }
     }
 }
@@ -2257,8 +2377,8 @@ static void add_hitmarker_x(CGMutablePathRef path, CGFloat cx, CGFloat cy, CGFlo
         if ([fm fileExistsAtPath:defCfg]) [self applyTouchCfgFile:defCfg];
         if ([fm fileExistsAtPath:adjCfg]) [self applyTouchCfgFile:adjCfg];
     }
-    [self appendLog:[NSString stringWithFormat:@"[FIRE-CFG] attack=(%.3f,%.3f) sprint=(%.3f,%.3f)",
-                     gFireAttackBtn.nx, gFireAttackBtn.ny, gSprintBtn.nx, gSprintBtn.ny]];
+    [self appendLog:[NSString stringWithFormat:@"[FIRE-CFG] attack=(%.3f,%.3f) sprint=(%.3f,%.3f) pedMove=(%.3f,%.3f)",
+                     gFireAttackBtn.nx, gFireAttackBtn.ny, gSprintBtn.nx, gSprintBtn.ny, gPedMoveBtn.nx, gPedMoveBtn.ny]];
 }
 
 - (void)dumpFullDiagnostic {
@@ -2295,86 +2415,288 @@ static void add_hitmarker_x(CGMutablePathRef path, CGFloat cx, CGFloat cy, CGFlo
                          i, t.dist, t.sx, t.sy, t.headY, t.footY, t.wx, t.wy, t.wz]];
     }
     float px = 0.0f, py = 0.0f, pz = 0.0f, gx = 0.0f, gy = 0.0f, gz = 0.0f;
+    int gslot = -1;
     void *ped = rio_get_player_ped_safe();
     BOOL hasP = ped ? rio_read_entity_pos(ped, &px, &py, &pz) : NO;
-    BOOL hasG = rio_read_quest_gps(&gx, &gy, &gz);
-    [self appendLog:[NSString stringWithFormat:@"[TP-DIAG] player=%d(%.1f,%.1f,%.1f) gps=%d(%.1f,%.1f,%.1f)",
-                     hasP, px, py, pz, hasG, gx, gy, gz]];
+    BOOL hasG = rio_read_quest_gps_detailed(&gx, &gy, &gz, &gslot);
+    if (gRioGameBase) {
+        const float *g0 = (const float *)(gRioGameBase + kRioGame_GpsDestPos_RVA);
+        const float *g1 = (const float *)(gRioGameBase + kRioGame_RadarGps1Pos_RVA);
+        const float *g2 = (const float *)(gRioGame_RadarGpsPos_RVA + gRioGameBase);
+        const float *g3 = (const float *)(gRioGameBase + kRioGame_RadarMarkPos_RVA);
+        uint8_t f1 = *(const uint8_t *)(gRioGameBase + kRioGame_RadarGps1Flag_RVA);
+        uint8_t f2 = *(const uint8_t *)(gRioGameBase + kRioGame_RadarGps2Flag_RVA);
+        [self appendLog:[NSString stringWithFormat:@"[FARM-DIAG] player=%d(%.1f,%.1f,%.1f) activeGps=%d(slot=%d %.1f,%.1f) dart=%d lbl=%d btn='%s' cam=%d",
+                         hasP, px, py, pz, hasG, gslot, gx, gy, gDartHookInstalled, gActionLabelVisible, gLastActionBtnType, gCamBasisValid]];
+        [self appendLog:[NSString stringWithFormat:@"[GPS-SLOTS] dest=(%.1f,%.1f) g1[f=%u]=(%.1f,%.1f) g2[f=%u]=(%.1f,%.1f) mark=(%.1f,%.1f)",
+                         g0[0], g0[1], f1, g1[0], g1[1], f2, g2[0], g2[1], g3[0], g3[1]]];
+    } else {
+        [self appendLog:@"[FARM-DIAG] gRioGameBase=0"];
+    }
     [self pushLogsToWebView];
 }
 
-- (void)pushTpInfoToWebView:(NSString *)overrideStatus {
+- (void)installDartObserverIfNeeded {
+    if (gDartHookInstalled || !gRioGameBase) return;
+    void **slot = (void **)(gRioGameBase + kRioGame_DartPostCObject_RVA);
+    void *cur = *slot;
+    if (cur && cur != (void *)hook_DartPostCObject) {
+        orig_DartPostCObject = (DartPostCObjectFn)cur;
+        if (gGotSwapCount < MAX_GOT_SWAPS) {
+            gGotSwaps[gGotSwapCount++] = (GotSwapRecord){ slot, cur, NO };
+        }
+        *slot = (void *)hook_DartPostCObject;
+        gDartHookInstalled = YES;
+        [self appendLog:[NSString stringWithFormat:@"[RPC] Dart_PostCObject_DL hooked @ 0x%lx", (unsigned long)cur]];
+    }
+}
+
+- (void)pushFarmInfoToWebView:(NSString *)overrideStatus {
     NSString *text = overrideStatus;
     if (!text.length) {
         float px = 0, py = 0, pz = 0, gx = 0, gy = 0, gz = 0;
         void *ped = rio_get_player_ped_safe();
         BOOL hasP = ped ? rio_read_entity_pos(ped, &px, &py, &pz) : NO;
         BOOL hasG = rio_read_quest_gps(&gx, &gy, &gz);
-        if (hasP && hasG) {
-            float dist = hypotf(gx - px, gy - py);
-            text = [NSString stringWithFormat:@"Bạn: %.0f, %.0f, %.0f | NV/GPS: %.0f, %.0f (%.0fm)",
-                    px, py, pz, gx, gy, dist];
-        } else if (hasP) {
-            text = [NSString stringWithFormat:@"Bạn: %.0f, %.0f, %.0f | Chưa có điểm NV/GPS",
-                    px, py, pz];
-        } else {
+        float ax = 0, ay = 0, az = 0, bx = 0, by = 0, bz = 0;
+        BOOL hasA = [self loadFarmPoint:@"a" x:&ax y:&ay z:&az];
+        BOOL hasB = [self loadFarmPoint:@"b" x:&bx y:&by z:&bz];
+        if (!hasP) {
             text = @"Chưa vào nhân vật trong game";
+        } else if (self.farmMode == 1) {
+            float d = hypotf(self.farmDstX - px, self.farmDstY - py);
+            text = [NSString stringWithFormat:@"Đang đi bộ tới NV/GPS (còn %.1fm)", d];
+        } else if (self.farmMode == 2) {
+            const char *stNames[4] = { "Đi tới A", "Đang đào tại A", "Mang về B", "Trả tại B" };
+            int stIdx = (self.farmStage >= 0 && self.farmStage < 4) ? self.farmStage : 0;
+            float d = (stIdx == 0) ? hypotf(ax - px, ay - py) : ((stIdx == 2) ? hypotf(bx - px, by - py) : 0.0f);
+            text = [NSString stringWithFormat:@"Farm Vòng #%d: %s (%.1fm) | Lbl=%d",
+                    self.farmCycles + 1, stNames[stIdx], d, gActionLabelVisible];
+        } else {
+            NSMutableString *s = [NSMutableString stringWithFormat:@"Bạn: %.0f, %.0f | A:%@ B:%@",
+                                  px, py, hasA ? @"OK" : @"--", hasB ? @"OK" : @"--"];
+            if (hasG) {
+                [s appendFormat:@" | GPS:%.0fm", hypotf(gx - px, gy - py)];
+            }
+            text = s;
         }
     }
     NSData *jsonData = [NSJSONSerialization dataWithJSONObject:@[text] options:0 error:nil];
     if (!jsonData) return;
     NSString *jsonArr = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
-    NSString *js = [NSString stringWithFormat:@"window.setCanxeloTpInfo && window.setCanxeloTpInfo((%@)[0]);", jsonArr];
+    NSString *js = [NSString stringWithFormat:@"window.setCanxeloFarmInfo && window.setCanxeloFarmInfo((%@)[0]);", jsonArr];
     [self.webView evaluateJavaScript:js completionHandler:nil];
 }
 
-- (void)startTeleportToX:(float)x y:(float)y z:(float)z label:(NSString *)label {
-    if (!rio_vec_valid(x, y, z)) {
-        [self pushTpInfoToWebView:@"Tọa độ không hợp lệ"];
-        return;
-    }
-    os_unfair_lock_lock(&gTpLock);
-    gTpDstX = x;
-    gTpDstY = y;
-    gTpDstZ = z;
-    gTpSmoothMode = self.state.tpSmooth;
-    gTpStepMeters = self.state.tpStepDist;
-    gTpLastStepTime = 0.0;
-    gTpStepsDone = 0;
-    gTpActive = YES;
-    os_unfair_lock_unlock(&gTpLock);
-    [self appendLog:[NSString stringWithFormat:@"[TP] Start %@ -> (%.1f, %.1f, %.1f) smooth=%d step=%.0fm",
-                     label, x, y, z, self.state.tpSmooth, self.state.tpStepDist]];
-    [self pushTpInfoToWebView:[NSString stringWithFormat:@"Đang tele tới %@ (%.0f, %.0f)...", label, x, y]];
+- (BOOL)loadFarmPoint:(NSString *)tag x:(float *)ox y:(float *)oy z:(float *)oz {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    if (![ud boolForKey:[NSString stringWithFormat:@"canxelo_farm_%@_ok", tag]]) return NO;
+    if (ox) *ox = [ud floatForKey:[NSString stringWithFormat:@"canxelo_farm_%@_x", tag]];
+    if (oy) *oy = [ud floatForKey:[NSString stringWithFormat:@"canxelo_farm_%@_y", tag]];
+    if (oz) *oz = [ud floatForKey:[NSString stringWithFormat:@"canxelo_farm_%@_z", tag]];
+    return YES;
 }
 
-- (void)saveCurrentPosToSlot:(int)slot {
+- (void)saveFarmPoint:(NSString *)tag label:(NSString *)label {
     void *ped = rio_get_player_ped_safe();
     float px = 0, py = 0, pz = 0;
     if (!ped || !rio_read_entity_pos(ped, &px, &py, &pz)) {
-        [self pushTpInfoToWebView:@"Không đọc được vị trí hiện tại"];
+        [self pushFarmInfoToWebView:@"Không đọc được vị trí hiện tại"];
         return;
     }
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
-    [ud setFloat:px forKey:[NSString stringWithFormat:@"canxelo_tp_%d_x", slot]];
-    [ud setFloat:py forKey:[NSString stringWithFormat:@"canxelo_tp_%d_y", slot]];
-    [ud setFloat:pz forKey:[NSString stringWithFormat:@"canxelo_tp_%d_z", slot]];
-    [ud setBool:YES forKey:[NSString stringWithFormat:@"canxelo_tp_%d_ok", slot]];
+    [ud setFloat:px forKey:[NSString stringWithFormat:@"canxelo_farm_%@_x", tag]];
+    [ud setFloat:py forKey:[NSString stringWithFormat:@"canxelo_farm_%@_y", tag]];
+    [ud setFloat:pz forKey:[NSString stringWithFormat:@"canxelo_farm_%@_z", tag]];
+    [ud setBool:YES forKey:[NSString stringWithFormat:@"canxelo_farm_%@_ok", tag]];
     [ud synchronize];
-    [self appendLog:[NSString stringWithFormat:@"[TP] Saved slot %d @ (%.1f, %.1f, %.1f)", slot, px, py, pz]];
-    [self pushTpInfoToWebView:[NSString stringWithFormat:@"Đã lưu Slot %d (%.0f, %.0f, %.0f)", slot, px, py, pz]];
+    [self appendLog:[NSString stringWithFormat:@"[FARM] Saved %@ @ (%.1f, %.1f, %.1f)", label, px, py, pz]];
+    [self pushFarmInfoToWebView:[NSString stringWithFormat:@"Đã lưu %@ (%.0f, %.0f)", label, px, py]];
 }
 
-- (void)teleportToSavedSlot:(int)slot {
-    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
-    if (![ud boolForKey:[NSString stringWithFormat:@"canxelo_tp_%d_ok", slot]]) {
-        [self pushTpInfoToWebView:[NSString stringWithFormat:@"Slot %d chưa lưu vị trí nào", slot]];
+- (void)resetFarmWalkWatchdog:(float)px y:(float)py {
+    CFTimeInterval now = CACurrentMediaTime();
+    self.farmStuckCheckTime = now;
+    self.farmStuckRefX = px;
+    self.farmStuckRefY = py;
+    self.farmStrafeUntil = 0.0;
+    self.farmStrafeDir = (self.farmStrafeDir == 0) ? 1 : -self.farmStrafeDir;
+}
+
+- (void)startWalkQuest {
+    float gx = 0, gy = 0, gz = 0;
+    if (!rio_read_quest_gps(&gx, &gy, &gz)) {
+        [self pushFarmInfoToWebView:@"Chưa có điểm nhiệm vụ hoặc ghim GPS trên bản đồ"];
         return;
     }
-    float x = [ud floatForKey:[NSString stringWithFormat:@"canxelo_tp_%d_x", slot]];
-    float y = [ud floatForKey:[NSString stringWithFormat:@"canxelo_tp_%d_y", slot]];
-    float z = [ud floatForKey:[NSString stringWithFormat:@"canxelo_tp_%d_z", slot]];
-    [self startTeleportToX:x y:y z:z label:[NSString stringWithFormat:@"Slot %d", slot]];
+    void *ped = rio_get_player_ped_safe();
+    float px = 0, py = 0, pz = 0;
+    if (!ped || !rio_read_entity_pos(ped, &px, &py, &pz)) {
+        [self pushFarmInfoToWebView:@"Chưa vào nhân vật trong game"];
+        return;
+    }
+    self.farmDstX = gx;
+    self.farmDstY = gy;
+    self.farmDstZ = gz;
+    self.farmMode = 1;
+    gNeedCamBasis = YES;
+    [self resetFarmWalkWatchdog:px y:py];
+    [self appendLog:[NSString stringWithFormat:@"[FARM] Auto-Walk GPS -> (%.1f, %.1f)", gx, gy]];
+    [self pushFarmInfoToWebView:nil];
+}
+
+- (void)startFarmLoopAB {
+    float ax = 0, ay = 0, az = 0, bx = 0, by = 0, bz = 0;
+    if (![self loadFarmPoint:@"a" x:&ax y:&ay z:&az] ||
+        ![self loadFarmPoint:@"b" x:&bx y:&by z:&bz]) {
+        [self pushFarmInfoToWebView:@"Hãy đứng tại bãi đá bấm Lưu A và tại kho bấm Lưu B trước"];
+        return;
+    }
+    void *ped = rio_get_player_ped_safe();
+    float px = 0, py = 0, pz = 0;
+    if (!ped || !rio_read_entity_pos(ped, &px, &py, &pz)) {
+        [self pushFarmInfoToWebView:@"Chưa vào nhân vật trong game"];
+        return;
+    }
+    self.farmCycles = 0;
+    self.farmStage = 0;
+    self.farmMode = 2;
+    gNeedCamBasis = YES;
+    [self resetFarmWalkWatchdog:px y:py];
+    [self appendLog:[NSString stringWithFormat:@"[FARM] Started A(%.1f,%.1f) <-> B(%.1f,%.1f)", ax, ay, bx, by]];
+    [self pushFarmInfoToWebView:nil];
+}
+
+- (void)stopFarm {
+    if (self.farmMode != 0) {
+        self.farmMode = 0;
+        gNeedCamBasis = NO;
+        joy_finger_release();
+        [self appendLog:@"[FARM] Stopped"];
+    }
+    [self pushFarmInfoToWebView:@"Đã dừng Auto-Farm"];
+}
+
+- (void)steerWalkTowardX:(float)dstX y:(float)dstY fromX:(float)px y:(float)py {
+    if (!gCamBasisValid) return;
+    float dx = dstX - px;
+    float dy = dstY - py;
+    float dist = hypotf(dx, dy);
+    if (dist < 0.01f) return;
+
+    float ux = dx / dist;
+    float uy = dy / dist;
+    float dirRight = ux * gCamRightX + uy * gCamRightY;
+    float dirFwd   = ux * gCamFwdX   + uy * gCamFwdY;
+
+    CFTimeInterval now = CACurrentMediaTime();
+    if (self.farmStrafeUntil > now) {
+        dirRight = (float)self.farmStrafeDir * 0.65f;
+        dirFwd   = 0.75f;
+    } else if ((now - self.farmStuckCheckTime) >= 2.5) {
+        float moved = hypotf(px - self.farmStuckRefX, py - self.farmStuckRefY);
+        self.farmStuckCheckTime = now;
+        self.farmStuckRefX = px;
+        self.farmStuckRefY = py;
+        if (moved < 0.35f) {
+            self.farmStrafeDir = (self.farmStrafeDir >= 0) ? -1 : 1;
+            self.farmStrafeUntil = now + 0.85;
+        }
+    }
+    joy_finger_steer(dirRight, dirFwd);
+}
+
+- (void)farmTick {
+    if (self.farmMode == 0) {
+        gNeedCamBasis = NO;
+        return;
+    }
+    gNeedCamBasis = YES;
+
+    void *ped = rio_get_player_ped_safe();
+    float px = 0, py = 0, pz = 0;
+    if (!ped || !rio_read_entity_pos(ped, &px, &py, &pz)) {
+        joy_finger_release();
+        return;
+    }
+
+    CFTimeInterval now = CACurrentMediaTime();
+    if (self.farmMode == 1) {
+        float dist = hypotf(self.farmDstX - px, self.farmDstY - py);
+        if (dist <= 1.8f) {
+            joy_finger_release();
+            self.farmMode = 0;
+            gNeedCamBasis = NO;
+            if (self.state.farmAutoInteract && gActionLabelVisible) {
+                rio_trigger_action_label_click();
+            }
+            [self appendLog:@"[FARM] Arrived at GPS/Quest"];
+            [self pushFarmInfoToWebView:@"Đã tới điểm NV/GPS"];
+            return;
+        }
+        [self steerWalkTowardX:self.farmDstX y:self.farmDstY fromX:px y:py];
+    } else if (self.farmMode == 2) {
+        float ax = 0, ay = 0, az = 0, bx = 0, by = 0, bz = 0;
+        if (![self loadFarmPoint:@"a" x:&ax y:&ay z:&az] ||
+            ![self loadFarmPoint:@"b" x:&bx y:&by z:&bz]) {
+            [self stopFarm];
+            return;
+        }
+        if (self.farmStage == 0) {
+            float d = hypotf(ax - px, ay - py);
+            if (d <= 1.8f) {
+                joy_finger_release();
+                self.farmStage = 1;
+                self.farmStageEnterTime = now;
+                self.farmMinedBaseline = gMinedOreTime;
+                self.farmClickedAtStage = NO;
+                [self appendLog:@"[FARM] Reached A (ore), mining..."];
+            } else {
+                [self steerWalkTowardX:ax y:ay fromX:px y:py];
+            }
+        } else if (self.farmStage == 1) {
+            joy_finger_release();
+            if (self.state.farmAutoInteract && gActionLabelVisible && !self.farmClickedAtStage) {
+                rio_trigger_action_label_click();
+                self.farmClickedAtStage = YES;
+            }
+            BOOL oreDone = (gMinedOreTime > self.farmMinedBaseline) && ((now - self.farmStageEnterTime) >= 1.2);
+            BOOL timedOut = (now - self.farmStageEnterTime) >= (double)self.state.farmWaitSec;
+            if (oreDone || timedOut) {
+                self.farmStage = 2;
+                [self resetFarmWalkWatchdog:px y:py];
+                [self appendLog:oreDone ? @"[FARM] Ore mined -> walking to B" : @"[FARM] Wait done -> walking to B"];
+            }
+        } else if (self.farmStage == 2) {
+            float d = hypotf(bx - px, by - py);
+            if (d <= 1.8f) {
+                joy_finger_release();
+                self.farmStage = 3;
+                self.farmStageEnterTime = now;
+                self.farmClickedAtStage = NO;
+                [self appendLog:@"[FARM] Reached B (warehouse)"];
+            } else {
+                [self steerWalkTowardX:bx y:by fromX:px y:py];
+            }
+        } else if (self.farmStage == 3) {
+            joy_finger_release();
+            if (self.state.farmAutoInteract && gActionLabelVisible && !self.farmClickedAtStage) {
+                rio_trigger_action_label_click();
+                self.farmClickedAtStage = YES;
+            }
+            if ((now - self.farmStageEnterTime) >= 1.6) {
+                self.farmCycles++;
+                self.farmStage = 0;
+                [self resetFarmWalkWatchdog:px y:py];
+                [self appendLog:[NSString stringWithFormat:@"[FARM] Cycle %d complete -> walking to A", self.farmCycles]];
+            }
+        }
+    }
+
+    if (self.panelContainer && !self.panelContainer.hidden && (now - self.farmLastUiPush) >= 0.4) {
+        self.farmLastUiPush = now;
+        [self pushFarmInfoToWebView:nil];
+    }
 }
 
 - (void)toggleQuickLock {
@@ -2456,10 +2778,10 @@ static void add_hitmarker_x(CGMutablePathRef path, CGFloat cx, CGFloat cy, CGFlo
             st.espMaxDist     = MAX(20.0f, MIN(200.0f, [d[@"espMaxDist"] floatValue]));
             st.speedEnabled   = [d[@"speedEnabled"] boolValue];
             st.speedScale     = d[@"speedScale"] ? MAX(0.50f, MIN(2.50f, [d[@"speedScale"] floatValue])) : 1.30f;
-            st.wideFovEnabled = [d[@"wideFovEnabled"] boolValue];
-            st.wideFovScale   = MAX(1.00f, MIN(1.60f, [d[@"wideFovScale"] floatValue]));
-            st.tpSmooth       = d[@"tpSmooth"] ? [d[@"tpSmooth"] boolValue] : YES;
-            st.tpStepDist     = d[@"tpStepDist"] ? MAX(6.0f, MIN(30.0f, [d[@"tpStepDist"] floatValue])) : 12.0f;
+            st.wideFovEnabled   = [d[@"wideFovEnabled"] boolValue];
+            st.wideFovScale     = MAX(1.00f, MIN(1.60f, [d[@"wideFovScale"] floatValue]));
+            st.farmAutoInteract = d[@"farmAutoInteract"] ? [d[@"farmAutoInteract"] boolValue] : YES;
+            st.farmWaitSec      = d[@"farmWaitSec"] ? MAX(2.0f, MIN(15.0f, [d[@"farmWaitSec"] floatValue])) : 6.0f;
             self.state = st;
 
             if (!st.aimFireEnabled && !st.aimLockEnabled) {
@@ -2486,32 +2808,18 @@ static void add_hitmarker_x(CGMutablePathRef path, CGFloat cx, CGFloat cy, CGFlo
             self.didDumpFiles = NO;
             @synchronized (self.logLines) { [self.logLines removeAllObjects]; }
             [self pushLogsToWebView];
-        } else if ([name isEqualToString:@"tpQuest"]) {
-            float gx = 0, gy = 0, gz = 0;
-            if (rio_read_quest_gps(&gx, &gy, &gz)) {
-                [self startTeleportToX:gx y:gy z:gz label:@"Nhiệm vụ/GPS"];
-            } else {
-                [self pushTpInfoToWebView:@"Chưa có điểm nhiệm vụ hoặc ghim GPS trên bản đồ"];
-            }
-        } else if ([name isEqualToString:@"tpStop"]) {
-            os_unfair_lock_lock(&gTpLock);
-            gTpActive = NO;
-            os_unfair_lock_unlock(&gTpLock);
-            [self pushTpInfoToWebView:@"Đã dừng Tele"];
-        } else if ([name isEqualToString:@"refreshTp"]) {
-            [self pushTpInfoToWebView:nil];
-        } else if ([name isEqualToString:@"savePos1"]) {
-            [self saveCurrentPosToSlot:1];
-        } else if ([name isEqualToString:@"savePos2"]) {
-            [self saveCurrentPosToSlot:2];
-        } else if ([name isEqualToString:@"savePos3"]) {
-            [self saveCurrentPosToSlot:3];
-        } else if ([name isEqualToString:@"tpPos1"]) {
-            [self teleportToSavedSlot:1];
-        } else if ([name isEqualToString:@"tpPos2"]) {
-            [self teleportToSavedSlot:2];
-        } else if ([name isEqualToString:@"tpPos3"]) {
-            [self teleportToSavedSlot:3];
+        } else if ([name isEqualToString:@"walkQuest"]) {
+            [self startWalkQuest];
+        } else if ([name isEqualToString:@"startFarmAB"]) {
+            [self startFarmLoopAB];
+        } else if ([name isEqualToString:@"stopFarm"]) {
+            [self stopFarm];
+        } else if ([name isEqualToString:@"refreshFarm"]) {
+            [self pushFarmInfoToWebView:nil];
+        } else if ([name isEqualToString:@"saveFarmA"]) {
+            [self saveFarmPoint:@"a" label:@"A (Bãi đá)"];
+        } else if ([name isEqualToString:@"saveFarmB"]) {
+            [self saveFarmPoint:@"b" label:@"B (Kho trả)"];
         } else if ([name isEqualToString:@"copyLog"]) {
             [self dumpFullDiagnostic];
             [UIPasteboard generalPasteboard].string = [self joinedLogs];
@@ -2578,9 +2886,9 @@ static void add_hitmarker_x(CGMutablePathRef path, CGFloat cx, CGFloat cy, CGFlo
     gCollectTargets = NO;
     gWideFovEnabled = NO;
     gSpeedEnabled = NO;
-    os_unfair_lock_lock(&gTpLock);
-    gTpActive = NO;
-    os_unfair_lock_unlock(&gTpLock);
+    gNeedCamBasis = NO;
+    self.farmMode = 0;
+    joy_finger_release();
     aim_finger_release();
     [self.displayLink invalidate];
     self.displayLink = nil;
