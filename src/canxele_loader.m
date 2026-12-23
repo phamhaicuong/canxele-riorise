@@ -1,8 +1,8 @@
 // C:\Users\xin chao\.gemini\antigravity\scratch\canxele_riorise\src\canxele_loader.m
 // Objective-C / canxele_loader.m / iOS 15.6+ / arm64 / target: com.novabits.riorise (RioRise 4.18.4 / 2.12.3)
-// v16: Auto TouchDefaultV2.cfg + Adjustable.cfg Exact Fire-Button Parser (zero manual placement, zero false triggers on Sprint/Jump/empty space)
-// + 160ms Tap-Fire Grace Window + Exact Local-Player Filter (close-range 1.5m+ enemies visible)
-// + 3-Clock Movement Speed Scaler (CACurrentMediaTime + OS_TimeMS gettimeofday + steady_clock::now 0x9b9000, excluding RakNet)
+// v17: Always-On 3D World-Locked Local-Player Exclusion (zero menu toggle, immune to over-the-shoulder ADS shift & off-screen feet)
+// + Auto TouchDefaultV2.cfg + Adjustable.cfg Fire-Button Parser + 160ms Tap-Fire Grace
+// + 3-Clock Movement Speed Scaler (CACurrentMediaTime + OS_TimeMS + steady_clock 0x9b9000, excluding RakNet)
 // + Auto GTA SA Crosshair (0.530*W, 0.400*H) with Red Hitmarker + Outlined Pro ESP + Wide FOV + NSURLError -3000 fix.
 
 #import <Foundation/Foundation.h>
@@ -31,7 +31,7 @@
 static NSString * const kBrandName          = @"canxelo";
 static NSString * const kDirName            = @"canxelo";
 static NSString * const kMenuFileName       = @"menu.html";
-static NSString * const kMenuVersionMarker  = @"<!-- canxelo-v16 -->";
+static NSString * const kMenuVersionMarker  = @"<!-- canxelo-v17 -->";
 static const NSTimeInterval kAttachDelaySec = 2.0;
 static const CGFloat kToggleWidth           = 88.0;
 static const CGFloat kToggleHeight          = 34.0;
@@ -85,10 +85,9 @@ static const RioSlotSpec kRioSteadyClock9b9Slot = { 0x9b9000, 0x6e769600ULL };
 static const RioSlotSpec kRioSteadyClockA6eSlot = { 0xa6ea98, 0x0ULL };
 
 typedef struct {
-    BOOL aimFireEnabled;   // Smooth FOV Aim ONLY when touch BEGINS inside exact Fire-button circle
+    BOOL aimFireEnabled;   // Smooth FOV Aim ONLY when touch BEGINS inside exact Fire-widget
     BOOL aimLockEnabled;   // Hard 3D Aim Lock (hands-free pin until target dies/off)
     BOOL showQuickBtn;
-    BOOL skipSelf;
     BOOL invertAimY;
     float aimHeightZ;      // 0.68 = Head, 0.32 = Chest, 0.0 = Body
     float fovRadius;       // 60 .. 280 pt
@@ -128,10 +127,10 @@ typedef struct {
 #define MAX_GOT_SWAPS     256
 
 // ============================================================================
-// Clean minimal "canxelo" menu HTML (v16)
+// Clean minimal "canxelo" menu HTML (v17)
 // ============================================================================
 static NSString * const kDefaultMenuHTML =
-@"<!-- canxelo-v16 -->"
+@"<!-- canxelo-v17 -->"
 @"<!doctype html><html lang='vi'><head><meta charset='utf-8'>"
 @"<meta name='viewport' content='width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no'>"
 @"<style>"
@@ -177,7 +176,6 @@ static NSString * const kDefaultMenuHTML =
 @"    <div class='row'><span class='lbl'>Nút LOCK nhanh trên màn hình</span><label class='sw'><input type='checkbox' id='showQuickBtn' checked onchange='sync()'><span class='sl'></span></label></div>"
 @"    <div class='sec'>CÀI ĐẶT NHẮM</div>"
 @"    <div class='row'><span class='lbl'>Vị trí ngắm</span><select id='aimHeight' onchange='sync()'><option value='0.68'>Đầu mục tiêu</option><option value='0.32'>Ngực / Cổ</option><option value='0.0'>Thân giữa</option></select></div>"
-@"    <div class='row'><span class='lbl'>Tự lọc bản thân</span><label class='sw'><input type='checkbox' id='skipSelf' checked onchange='sync()'><span class='sl'></span></label></div>"
 @"    <div class='row'><span class='lbl'>Hiện vòng FOV & Tâm FPS</span><label class='sw'><input type='checkbox' id='showFov' checked onchange='sync()'><span class='sl'></span></label></div>"
 @"    <div class='row'><span class='lbl'>Vòng FOV</span><input type='range' id='fovRadius' min='60' max='280' step='10' value='140' oninput='sync()'><span class='val' id='v_fovRadius'>140px</span></div>"
 @"    <div class='row'><span class='lbl'>Tốc độ kéo tâm</span><input type='range' id='aimSpeed' min='15' max='100' step='5' value='55' oninput='sync()'><span class='val' id='v_aimSpeed'>55%</span></div>"
@@ -231,7 +229,7 @@ static NSString * const kDefaultMenuHTML =
 @"  const s={"
 @"    aimFireEnabled:g('aimFireEnabled').checked,aimLockEnabled:g('aimLockEnabled').checked,"
 @"    showQuickBtn:g('showQuickBtn').checked,aimHeightZ:parseFloat(g('aimHeight').value),"
-@"    skipSelf:g('skipSelf').checked,invertAimY:g('invertAimY').checked,"
+@"    invertAimY:g('invertAimY').checked,"
 @"    showFov:g('showFov').checked,fovRadius:fov,aimSpeed:sp/100.0,minTargetDist:md,"
 @"    espEnabled:g('espEnabled').checked,espBox:g('espBox').checked,espLine:g('espLine').checked,"
 @"    espHead:g('espHead').checked,espDist:g('espDist').checked,espMaxDist:emd,"
@@ -805,6 +803,7 @@ static const ProgUniformInfo *inspect_and_cache_program(GLuint program) {
 
 static BOOL project_world_point(const GLfloat view[16], const GLfloat proj[16],
                                 float wx, float wy, float wz,
+                                BOOL allowOffscreen,
                                 float *outSX, float *outSY, float *outDist) {
     float vx = view[0] * wx + view[4] * wy + view[8]  * wz + view[12];
     float vy = view[1] * wx + view[5] * wy + view[9]  * wz + view[13];
@@ -814,11 +813,12 @@ static BOOL project_world_point(const GLfloat view[16], const GLfloat proj[16],
     float cx = proj[0] * vx + proj[4] * vy + proj[8]  * vz + proj[12] * vw;
     float cy = proj[1] * vx + proj[5] * vy + proj[9]  * vz + proj[13] * vw;
     float cw = proj[3] * vx + proj[7] * vy + proj[11] * vz + proj[15] * vw;
-    if (cw <= 0.1f) return NO;
+    if (cw <= (allowOffscreen ? 0.05f : 0.1f)) return NO;
 
     float ndcX = cx / cw;
     float ndcY = cy / cw;
-    if (ndcX < -1.35f || ndcX > 1.35f || ndcY < -1.35f || ndcY > 1.35f) return NO;
+    float lim = allowOffscreen ? 4.0f : 1.35f;
+    if (ndcX < -lim || ndcX > lim || ndcY < -lim || ndcY > lim) return NO;
 
     if (outSX) *outSX = (ndcX * 0.5f + 0.5f) * gScreenW;
     if (outSY) *outSY = (0.5f - ndcY * 0.5f) * gScreenH;
@@ -875,7 +875,7 @@ static void collect_skinned_target(const ProgUniformInfo *info, const GLfloat pr
     }
 
     float sx = 0, sy = 0, dist = 0;
-    if (!project_world_point(view, proj, aimWX, aimWY, aimWZ, &sx, &sy, &dist)) return;
+    if (!project_world_point(view, proj, aimWX, aimWY, aimWZ, NO, &sx, &sy, &dist)) return;
 
     float headWX = hasObj ? (obj[0]*bx + obj[4]*by + obj[8]*hz  + obj[12]) : bx;
     float headWY = hasObj ? (obj[1]*bx + obj[5]*by + obj[9]*hz  + obj[13]) : by;
@@ -886,8 +886,8 @@ static void collect_skinned_target(const ProgUniformInfo *info, const GLfloat pr
     float footWZ = hasObj ? (obj[2]*bx + obj[6]*by + obj[10]*fz + obj[14]) : fz;
 
     float hx = sx, hy = sy - 8.0f, fx = sx, fy = sy + 24.0f;
-    project_world_point(view, proj, headWX, headWY, headWZ, &hx, &hy, NULL);
-    project_world_point(view, proj, footWX, footWY, footWZ, &fx, &fy, NULL);
+    project_world_point(view, proj, headWX, headWY, headWZ, YES, &hx, &hy, NULL);
+    project_world_point(view, proj, footWX, footWY, footWZ, YES, &fx, &fy, NULL);
 
     if (gPendingCount < MAX_FRAME_TARGETS) {
         gPendingTargets[gPendingCount++] = (CanxeloTarget){ sx, sy, hx, hy, fx, fy, dist, aimWX, aimWY, aimWZ };
@@ -998,6 +998,11 @@ static void *hook_dlsym(void *handle, const char *symbol) {
 @property (nonatomic, assign) BOOL hasPinnedTarget;
 @property (nonatomic, assign) CanxeloTarget pinnedTarget;
 @property (nonatomic, assign) NSInteger missedPinFrames;
+@property (nonatomic, assign) BOOL selfWorldValid;
+@property (nonatomic, assign) float selfWX;
+@property (nonatomic, assign) float selfWY;
+@property (nonatomic, assign) float selfWZ;
+@property (nonatomic, assign) NSInteger selfMissedFrames;
 @property (nonatomic, assign) CFTimeInterval hitFlashUntil;
 @end
 
@@ -1019,7 +1024,6 @@ static void *hook_dlsym(void *handle, const char *symbol) {
         _state.aimFireEnabled = NO;
         _state.aimLockEnabled = NO;
         _state.showQuickBtn   = YES;
-        _state.skipSelf       = YES;
         _state.invertAimY     = NO;
         _state.aimHeightZ     = 0.68f;
         _state.fovRadius      = 140.0f;
@@ -1227,7 +1231,7 @@ static void *hook_dlsym(void *handle, const char *symbol) {
         });
     }
 
-    [self appendLog:@"[canxelo] Ready (v16 Auto Fire-Widget + 3-Clock Speed + Pro ESP)"];
+    [self appendLog:@"[canxelo] Ready (v17 Always-On 3D Self-Lock + Auto Fire-Widget + 3-Clock Speed)"];
 }
 
 - (NSURL *)menuFileURL {
@@ -1332,6 +1336,8 @@ static void add_hitmarker_x(CGMutablePathRef path, CGFloat cx, CGFloat cy, CGFlo
     if (!gCollectTargets) {
         self.hasPinnedTarget = NO;
         self.missedPinFrames = 0;
+        self.selfWorldValid = NO;
+        self.selfMissedFrames = 0;
         aim_finger_release();
         [self updateQuickLockStyle:NO];
         [CATransaction begin];
@@ -1361,19 +1367,86 @@ static void add_hitmarker_x(CGMutablePathRef path, CGFloat cx, CGFloat cy, CGFlo
     }
     os_unfair_lock_unlock(&gTargetLock);
 
-    // 1. Auto-filter local player (verified live in RioRise: local ped sits at sx ~ 0.5*W, dist 2.8..5.5m, footY > 0.68*H)
+    // 1. ALWAYS-ON Multi-Layer Local-Player Self Exclusion (3D world-locked across normal walk & over-the-shoulder ADS)
+    BOOL isSelfTarget[MAX_FRAME_TARGETS];
+    memset(isSelfTarget, 0, sizeof(isSelfTarget));
     int selfIdx = -1;
-    if (self.state.skipSelf && count > 0) {
+
+    if (count > 0) {
         CGFloat midX = w * 0.5;
-        CGFloat bestScore = 1e9;
-        for (int i = 0; i < count; i++) {
-            CanxeloTarget t = localTargets[i];
-            CGFloat dxCenter = fabs(t.sx - midX);
-            if (t.dist < 5.5f && dxCenter < w * 0.085 && t.sy > h * 0.32 && t.footY > h * 0.68) {
-                CGFloat score = dxCenter + t.dist * 6.0;
-                if (score < bestScore) {
-                    bestScore = score;
-                    selfIdx = i;
+        // Layer A: Continuous 3D world-position tracker (stays locked onto local player even when ADS shifts character left & zooms in)
+        if (self.selfWorldValid) {
+            float bestScore = 1e9f;
+            for (int i = 0; i < count; i++) {
+                CanxeloTarget t = localTargets[i];
+                if (t.dist > 6.5f) continue;
+                float dxy = hypotf(t.wx - self.selfWX, t.wy - self.selfWY);
+                float dz  = fabsf(t.wz - self.selfWZ);
+                if (dxy < 1.50f && dz < 1.60f && t.sx <= w * 0.62f) {
+                    float score = dxy + (i == 0 ? -0.35f : 0.0f) + (t.dist * 0.05f);
+                    if (score < bestScore) {
+                        bestScore = score;
+                        selfIdx = i;
+                    }
+                }
+            }
+        }
+
+        // Layer B1: Normal 3rd-person acquisition (local ped centered at sx ~ 0.50*W, dist 1.5..5.6m, footY > 0.65*H)
+        if (selfIdx < 0) {
+            CGFloat bestScore = 1e9;
+            for (int i = 0; i < count; i++) {
+                CanxeloTarget t = localTargets[i];
+                CGFloat dxCenter = fabs(t.sx - midX);
+                if (t.dist < 5.6f && dxCenter < w * 0.11 && t.sy > h * 0.20 && t.footY > h * 0.65) {
+                    CGFloat score = dxCenter + t.dist * 5.0 - (i == 0 ? 22.0 : 0.0);
+                    if (score < bestScore) {
+                        bestScore = score;
+                        selfIdx = i;
+                    }
+                }
+            }
+        }
+
+        // Layer B2: Over-the-shoulder ADS acquisition fallback (local ped shifted left of crosshair, zoomed dist < 3.8m)
+        if (selfIdx < 0) {
+            CGFloat bestScore = 1e9;
+            for (int i = 0; i < count; i++) {
+                CanxeloTarget t = localTargets[i];
+                if (t.dist < 3.8f && t.sx >= w * 0.10 && t.sx <= w * 0.54 && t.sy > h * 0.15 && t.footY > h * 0.72) {
+                    CGFloat score = t.dist * 20.0 - (i == 0 ? 25.0 : 0.0);
+                    if (score < bestScore) {
+                        bestScore = score;
+                        selfIdx = i;
+                    }
+                }
+            }
+        }
+
+        if (selfIdx >= 0) {
+            self.selfWorldValid = YES;
+            self.selfWX = localTargets[selfIdx].wx;
+            self.selfWY = localTargets[selfIdx].wy;
+            self.selfWZ = localTargets[selfIdx].wz;
+            self.selfMissedFrames = 0;
+            isSelfTarget[selfIdx] = YES;
+        } else if (self.selfWorldValid) {
+            self.selfMissedFrames++;
+            if (self.selfMissedFrames > 25) {
+                self.selfWorldValid = NO;
+                self.selfMissedFrames = 0;
+            }
+        }
+
+        // Layer C: Exclude any extra skinned meshes/accessories attached to local player within 0.85m horizontally
+        if (self.selfWorldValid) {
+            for (int i = 0; i < count; i++) {
+                if (isSelfTarget[i]) continue;
+                CanxeloTarget t = localTargets[i];
+                float dxy = hypotf(t.wx - self.selfWX, t.wy - self.selfWY);
+                float dz  = fabsf(t.wz - self.selfWZ);
+                if (dxy < 0.85f && dz < 1.60f) {
+                    isSelfTarget[i] = YES;
                 }
             }
         }
@@ -1392,7 +1465,7 @@ static void add_hitmarker_x(CGMutablePathRef path, CGFloat cx, CGFloat cy, CGFlo
 
         CGFloat bestFov = self.state.fovRadius;
         for (int i = 0; i < count; i++) {
-            if (i == selfIdx) continue;
+            if (isSelfTarget[i]) continue;
             CanxeloTarget t = localTargets[i];
             if (t.dist < self.state.minTargetDist || t.dist > 150.0f) continue;
             if (t.sx < 0.0f || t.sx > w || t.sy < 0.0f || t.sy > h) continue;
@@ -1415,7 +1488,7 @@ static void add_hitmarker_x(CGMutablePathRef path, CGFloat cx, CGFloat cy, CGFlo
         if (self.hasPinnedTarget) {
             float bestMatch3D = 2.6f;
             for (int i = 0; i < count; i++) {
-                if (i == selfIdx) continue;
+                if (isSelfTarget[i]) continue;
                 CanxeloTarget t = localTargets[i];
                 if (t.dist < self.state.minTargetDist || t.dist > 150.0f) continue;
                 float dx3 = t.wx - self.pinnedTarget.wx;
@@ -1444,7 +1517,7 @@ static void add_hitmarker_x(CGMutablePathRef path, CGFloat cx, CGFloat cy, CGFlo
         if (!hasTarget) {
             CGFloat bestDist = hypot(w, h);
             for (int i = 0; i < count; i++) {
-                if (i == selfIdx) continue;
+                if (isSelfTarget[i]) continue;
                 CanxeloTarget t = localTargets[i];
                 if (t.dist < self.state.minTargetDist || t.dist > 150.0f) continue;
                 if (t.sx < 0.0f || t.sx > w || t.sy < 0.0f || t.sy > h) continue;
@@ -1492,7 +1565,7 @@ static void add_hitmarker_x(CGMutablePathRef path, CGFloat cx, CGFloat cy, CGFlo
     [CATransaction setDisableActions:YES];
 
     for (int i = 0; i < count; i++) {
-        if (i == selfIdx) continue;
+        if (isSelfTarget[i]) continue;
         CanxeloTarget t = localTargets[i];
         if (t.dist < self.state.minTargetDist || t.dist > self.state.espMaxDist) continue;
         if (t.sx < -40.0f || t.sx > w + 40.0f || t.sy < -40.0f || t.sy > h + 40.0f) continue;
@@ -2025,7 +2098,6 @@ static void add_hitmarker_x(CGMutablePathRef path, CGFloat cx, CGFloat cy, CGFlo
             if (st.aimFireEnabled && st.aimLockEnabled) st.aimLockEnabled = NO;
             st.showQuickBtn   = d[@"showQuickBtn"] ? [d[@"showQuickBtn"] boolValue] : YES;
             st.aimHeightZ     = d[@"aimHeightZ"] ? MAX(-0.5f, MIN(1.4f, [d[@"aimHeightZ"] floatValue])) : 0.68f;
-            st.skipSelf       = d[@"skipSelf"] ? [d[@"skipSelf"] boolValue] : YES;
             st.invertAimY     = [d[@"invertAimY"] boolValue];
             st.showFov        = d[@"showFov"] ? [d[@"showFov"] boolValue] : YES;
             st.fovRadius      = MAX(40.0f, MIN(360.0f, [d[@"fovRadius"] floatValue]));
