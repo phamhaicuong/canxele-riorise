@@ -40,7 +40,7 @@ jobs:
           lipo -info dist/canxele_loader.dylib
           otool -L dist/canxele_loader.dylib
           # Fail build if any non-system / jailbreak dependency leaked in
-          if otool -L dist/canxele_loader.dylib | grep -E "/Library/|Substrate|ElleKit"; then
+          if otool -L dist/canxele_loader.dylib | grep -E "^[[:space:]]+/Library/|Substrate|ElleKit"; then
             echo "ERROR: Unexpected jailbreak dependency detected!"
             exit 1
           fi
