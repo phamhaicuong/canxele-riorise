@@ -2422,7 +2422,7 @@ static void add_hitmarker_x(CGMutablePathRef path, CGFloat cx, CGFloat cy, CGFlo
     if (gRioGameBase) {
         const float *g0 = (const float *)(gRioGameBase + kRioGame_GpsDestPos_RVA);
         const float *g1 = (const float *)(gRioGameBase + kRioGame_RadarGps1Pos_RVA);
-        const float *g2 = (const float *)(gRioGame_RadarGpsPos_RVA + gRioGameBase);
+        const float *g2 = (const float *)(kRioGame_RadarGpsPos_RVA + gRioGameBase);
         const float *g3 = (const float *)(gRioGameBase + kRioGame_RadarMarkPos_RVA);
         uint8_t f1 = *(const uint8_t *)(gRioGameBase + kRioGame_RadarGps1Flag_RVA);
         uint8_t f2 = *(const uint8_t *)(gRioGameBase + kRioGame_RadarGps2Flag_RVA);
