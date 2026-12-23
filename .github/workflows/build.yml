@@ -8,24 +8,34 @@ on:
 
 jobs:
   build-dylib:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Install Clang + ld64.lld & iPhoneOS SDK
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld llvm
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git /tmp/sdks
+          git -C /tmp/sdks sparse-checkout set iPhoneOS16.5.sdk
+
       - name: Compile arm64 iOS dylib (minOS 15.6, zero jailbreak deps)
         run: |
           set -euo pipefail
-          SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
+          SDK_PATH="/tmp/sdks/iPhoneOS16.5.sdk"
           mkdir -p dist
-          xcrun --sdk iphoneos clang \
+          clang \
+            -target arm64-apple-ios15.6 \
             -arch arm64 \
             -isysroot "$SDK_PATH" \
             -miphoneos-version-min=15.6 \
+            -fuse-ld=lld \
             -dynamiclib \
             -fobjc-arc \
             -O2 \
-            -install_name @rpath/canxele_loader.dylib \
+            -Wl,-install_name,@rpath/canxele_loader.dylib \
             -framework Foundation \
             -framework UIKit \
             -framework CoreGraphics \
@@ -38,10 +48,10 @@ jobs:
       - name: Verify architecture and dependencies
         run: |
           set -euo pipefail
-          lipo -info dist/canxele_loader.dylib
-          otool -L dist/canxele_loader.dylib
-          # Fail build if any non-system / jailbreak dependency leaked in
-          if otool -L dist/canxele_loader.dylib | grep -E "^[[:space:]]+/Library/|Substrate|ElleKit"; then
+          file dist/canxele_loader.dylib
+          llvm-objdump --macho --private-headers dist/canxele_loader.dylib | head -n 45
+          llvm-otool -L dist/canxele_loader.dylib
+          if llvm-otool -L dist/canxele_loader.dylib | grep -E "^[[:space:]]+(/Library/|.*Substrate|.*ElleKit)"; then
             echo "ERROR: Unexpected jailbreak dependency detected!"
             exit 1
           fi
