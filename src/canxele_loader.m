@@ -1,7 +1,7 @@
 // C:\Users\xin chao\.gemini\antigravity\scratch\canxele_riorise\src\canxele_loader.m
 // Objective-C / canxele_loader.m / iOS 15.6+ / arm64 / target: com.novabits.riorise (RioRise 4.18.4 / 2.12.3)
-// v9: NSURLError -3000 fix + RioGame GOT/addend/dlsym swaps + __DATA/__DATASTUB runtime pointer scan
-// + EAGLContext frame boundary + active-uniform auto-discovery + cumulative UITouch steering.
+// v10: NSURLError -3000 fix + 3D Head-offset Target Lock + Auto Self-Filter + Sticky Target + Quick Floating LOCK Button
+// + Wide FOV (ProjMatrix scale with per-draw restore) + RioGame GOT/addend/__DATA scan. Zero CydiaSubstrate, zero RWX.
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
@@ -28,12 +28,14 @@
 static NSString * const kBrandName          = @"canxelo";
 static NSString * const kDirName            = @"canxelo";
 static NSString * const kMenuFileName       = @"menu.html";
-static NSString * const kMenuVersionMarker  = @"<!-- canxelo-v9 -->";
+static NSString * const kMenuVersionMarker  = @"<!-- canxelo-v10 -->";
 static const NSTimeInterval kAttachDelaySec = 2.0;
 static const CGFloat kToggleWidth           = 88.0;
 static const CGFloat kToggleHeight          = 34.0;
-static const CGFloat kPanelWidth            = 380.0;
-static const CGFloat kPanelHeight           = 300.0;
+static const CGFloat kQuickLockWidth        = 76.0;
+static const CGFloat kQuickLockHeight       = 34.0;
+static const CGFloat kPanelWidth            = 385.0;
+static const CGFloat kPanelHeight           = 320.0;
 static const CGFloat kSafeMargin            = 12.0;
 static const NSUInteger kMaxLogLines        = 200;
 
@@ -64,12 +66,16 @@ static const RioSlotSpec kRioDrawElementsSlots[] = {
 typedef struct {
     BOOL lockEnabled;
     int lockMode;          // 2 = Target Lock (Aim), 0 = Full Camera Freeze, 1 = Vertical Pitch Freeze
+    BOOL showQuickBtn;
+    BOOL skipSelf;
+    float aimHeightZ;      // 3D local +Z offset in ObjMatrix: 0.72 = Head, 0.35 = Chest, 0.0 = Pelvis
     float zoneStartPct;    // 0.30 .. 0.75 (right-side touch zone)
     float fovRadius;       // 60.0 .. 300.0 pt
-    float smoothness;      // 0.10 .. 1.00
-    float minTargetDist;   // 1.5 .. 8.0 units (filters out local player)
-    float aimYOffset;      // pt bias
+    float smoothness;      // 0.15 .. 1.00
+    float minTargetDist;   // 2.0 .. 8.0 units
     BOOL showFov;
+    BOOL wideFovEnabled;
+    float wideFovScale;    // 1.00 .. 1.60
 } CanxeloState;
 
 typedef struct {
@@ -86,18 +92,18 @@ typedef struct {
 #define MAX_GOT_SWAPS     256
 
 // ============================================================================
-// Clean minimal "canxelo" menu HTML (v9)
+// Clean minimal "canxelo" menu HTML (v10)
 // ============================================================================
 static NSString * const kDefaultMenuHTML =
-@"<!-- canxelo-v9 -->"
+@"<!-- canxelo-v10 -->"
 @"<!doctype html><html lang='vi'><head><meta charset='utf-8'>"
 @"<meta name='viewport' content='width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no'>"
 @"<style>"
 @"*{box-sizing:border-box;margin:0;padding:0;-webkit-user-select:none;font-family:-apple-system,system-ui,sans-serif;}"
 @"body{background:rgba(24,29,38,0.94);color:#e5e7eb;font-size:13px;overflow:hidden;height:100vh;display:flex;flex-direction:column;}"
-@".tabs{display:flex;align-items:center;gap:6px;padding:8px 10px;background:rgba(16,20,27,0.92);border-bottom:1px solid rgba(255,255,255,0.08);}"
-@".brand{font-weight:800;font-size:14px;letter-spacing:.6px;color:#38bdf8;margin-right:6px;white-space:nowrap;}"
-@".tab{flex:1;text-align:center;padding:6px;border-radius:8px;font-size:11.5px;font-weight:700;color:#94a3b8;background:transparent;border:none;}"
+@".tabs{display:flex;align-items:center;gap:5px;padding:8px 10px;background:rgba(16,20,27,0.92);border-bottom:1px solid rgba(255,255,255,0.08);}"
+@".brand{font-weight:800;font-size:14px;letter-spacing:.6px;color:#38bdf8;margin-right:4px;white-space:nowrap;}"
+@".tab{flex:1;text-align:center;padding:6px 4px;border-radius:8px;font-size:11px;font-weight:700;color:#94a3b8;background:transparent;border:none;}"
 @".tab.active{background:#0ea5e9;color:#ffffff;}"
 @".content{flex:1;overflow-y:auto;padding:10px 12px;-webkit-overflow-scrolling:touch;}"
 @".pane{display:none;flex-direction:column;gap:8px;}"
@@ -105,7 +111,7 @@ static NSString * const kDefaultMenuHTML =
 @".sec{font-size:11px;font-weight:800;color:#cbd5e1;letter-spacing:.4px;padding-left:8px;border-left:3px solid #0ea5e9;}"
 @".row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 11px;border-radius:9px;background:rgba(48,57,71,0.72);border:1px solid rgba(255,255,255,0.06);}"
 @".lbl{font-size:12px;color:#f1f5f9;flex:1;}"
-@".val{font-size:11.5px;font-weight:700;color:#38bdf8;min-width:42px;text-align:right;}"
+@".val{font-size:11.5px;font-weight:700;color:#38bdf8;min-width:44px;text-align:right;}"
 @".sw{position:relative;width:42px;height:22px;flex-shrink:0;}"
 @".sw input{opacity:0;width:0;height:0;}"
 @".sl{position:absolute;inset:0;background:#475569;border-radius:22px;transition:.18s;}"
@@ -117,25 +123,34 @@ static NSString * const kDefaultMenuHTML =
 @"select{background:rgba(28,34,44,0.96);color:#38bdf8;border:1px solid rgba(56,189,248,0.35);border-radius:7px;padding:5px 7px;font-size:11.5px;font-weight:600;outline:none;}"
 @".btnrow{display:flex;gap:6px;}"
 @".btn{flex:1;padding:7px 6px;border-radius:8px;border:1px solid rgba(56,189,248,0.4);background:rgba(14,165,233,0.18);color:#e0f2fe;font-weight:700;font-size:11.5px;}"
-@".logbox{background:rgba(10,13,18,0.94);border:1px solid rgba(255,255,255,0.08);border-radius:8px;padding:8px;font-family:ui-monospace,Menlo,monospace;font-size:10px;line-height:1.35;color:#93c5fd;white-space:pre-wrap;word-break:break-all;height:175px;overflow-y:auto;user-select:text;-webkit-user-select:text;}"
+@".logbox{background:rgba(10,13,18,0.94);border:1px solid rgba(255,255,255,0.08);border-radius:8px;padding:8px;font-family:ui-monospace,Menlo,monospace;font-size:10px;line-height:1.35;color:#93c5fd;white-space:pre-wrap;word-break:break-all;height:185px;overflow-y:auto;user-select:text;-webkit-user-select:text;}"
 @"</style></head><body>"
 @"<div class='tabs'>"
 @"  <span class='brand'>canxelo</span>"
-@"  <button class='tab active' onclick='setTab(0,this)'>LOCK MỤC TIÊU</button>"
-@"  <button class='tab' onclick='setTab(1,this)'>HỆ THỐNG</button>"
+@"  <button class='tab active' onclick='setTab(0,this)'>LOCK</button>"
+@"  <button class='tab' onclick='setTab(1,this)'>GÓC NHÌN</button>"
+@"  <button class='tab' onclick='setTab(2,this)'>HỆ THỐNG</button>"
 @"</div>"
 @"<div class='content'>"
 @"  <div class='pane active' id='p0'>"
 @"    <div class='sec'>TARGET LOCK</div>"
 @"    <div class='row'><span class='lbl'>Bật Lock</span><label class='sw'><input type='checkbox' id='lockEnabled' onchange='sync()'><span class='sl'></span></label></div>"
+@"    <div class='row'><span class='lbl'>Nút LOCK nhanh trên màn hình</span><label class='sw'><input type='checkbox' id='showQuickBtn' checked onchange='sync()'><span class='sl'></span></label></div>"
+@"    <div class='row'><span class='lbl'>Vị trí khóa</span><select id='aimHeight' onchange='sync()'><option value='0.72'>Đầu mục tiêu</option><option value='0.35'>Ngực / Cổ</option><option value='0.0'>Thân giữa</option></select></div>"
 @"    <div class='row'><span class='lbl'>Chế độ</span><select id='lockMode' onchange='sync()'><option value='2'>Lock mục tiêu (Aim)</option><option value='0'>Khóa góc nhìn (Toàn bộ)</option><option value='1'>Khóa trục dọc (Giữ ngang)</option></select></div>"
-@"    <div class='row'><span class='lbl'>Hiện vòng FOV & Tâm</span><label class='sw'><input type='checkbox' id='showFov' checked onchange='sync()'><span class='sl'></span></label></div>"
-@"    <div class='row'><span class='lbl'>Vòng FOV</span><input type='range' id='fovRadius' min='60' max='300' step='10' value='160' oninput='sync()'><span class='val' id='v_fovRadius'>160px</span></div>"
-@"    <div class='row'><span class='lbl'>Độ mượt (Smooth)</span><input type='range' id='smoothness' min='10' max='100' step='5' value='45' oninput='sync()'><span class='val' id='v_smoothness'>45%</span></div>"
-@"    <div class='row'><span class='lbl'>Lọc khoảng cách gần</span><input type='range' id='minDist' min='15' max='80' step='5' value='35' oninput='sync()'><span class='val' id='v_minDist'>3.5m</span></div>"
-@"    <div class='row'><span class='lbl'>Vùng chạm (bên phải)</span><input type='range' id='zoneStart' min='30' max='75' step='5' value='50' oninput='sync()'><span class='val' id='v_zoneStart'>50%</span></div>"
+@"    <div class='row'><span class='lbl'>Tự lọc bản thân</span><label class='sw'><input type='checkbox' id='skipSelf' checked onchange='sync()'><span class='sl'></span></label></div>"
+@"    <div class='row'><span class='lbl'>Hiện vòng FOV & Điểm đầu</span><label class='sw'><input type='checkbox' id='showFov' checked onchange='sync()'><span class='sl'></span></label></div>"
+@"    <div class='row'><span class='lbl'>Vòng FOV</span><input type='range' id='fovRadius' min='60' max='300' step='10' value='170' oninput='sync()'><span class='val' id='v_fovRadius'>170px</span></div>"
+@"    <div class='row'><span class='lbl'>Độ mượt (Smooth)</span><input type='range' id='smoothness' min='15' max='100' step='5' value='55' oninput='sync()'><span class='val' id='v_smoothness'>55%</span></div>"
+@"    <div class='row'><span class='lbl'>Lọc khoảng cách gần</span><input type='range' id='minDist' min='20' max='80' step='5' value='42' oninput='sync()'><span class='val' id='v_minDist'>4.2m</span></div>"
 @"  </div>"
 @"  <div class='pane' id='p1'>"
+@"    <div class='sec'>MỞ RỘNG GÓC NHÌN (WIDE FOV)</div>"
+@"    <div class='row'><span class='lbl'>Bật mở rộng góc nhìn</span><label class='sw'><input type='checkbox' id='wideFovEnabled' onchange='sync()'><span class='sl'></span></label></div>"
+@"    <div class='row'><span class='lbl'>Mức mở rộng</span><input type='range' id='wideFovScale' min='100' max='160' step='5' value='125' oninput='sync()'><span class='val' id='v_wideFovScale'>1.25x</span></div>"
+@"    <div class='row'><span class='lbl'>Vùng chạm kéo (bên phải)</span><input type='range' id='zoneStart' min='30' max='75' step='5' value='45' oninput='sync()'><span class='val' id='v_zoneStart'>45%</span></div>"
+@"  </div>"
+@"  <div class='pane' id='p2'>"
 @"    <div class='btnrow'>"
 @"      <button class='btn' onclick='cmd(\"reload\")'>Reload</button>"
 @"      <button class='btn' onclick='cmd(\"refreshLog\")'>Cập nhật Log</button>"
@@ -145,21 +160,24 @@ static NSString * const kDefaultMenuHTML =
 @"  </div>"
 @"</div>"
 @"<script>"
-@"function setTab(i,el){document.querySelectorAll('.tab').forEach(b=>b.classList.remove('active'));el.classList.add('active');document.querySelectorAll('.pane').forEach((p,idx)=>p.classList.toggle('active',idx===i));if(i===1)cmd('refreshLog');}"
+@"function setTab(i,el){document.querySelectorAll('.tab').forEach(b=>b.classList.remove('active'));el.classList.add('active');document.querySelectorAll('.pane').forEach((p,idx)=>p.classList.toggle('active',idx===i));if(i===2)cmd('refreshLog');}"
 @"function sync(){"
 @"  const fov=parseInt(g('fovRadius').value,10);"
 @"  const sm=parseInt(g('smoothness').value,10);"
 @"  const md=parseInt(g('minDist').value,10)/10.0;"
 @"  const zs=parseInt(g('zoneStart').value,10);"
+@"  const wf=parseInt(g('wideFovScale').value,10)/100.0;"
 @"  g('v_fovRadius').textContent=fov+'px';"
 @"  g('v_smoothness').textContent=sm+'%';"
 @"  g('v_minDist').textContent=md.toFixed(1)+'m';"
 @"  g('v_zoneStart').textContent=zs+'%';"
-@"  const s={lockEnabled:g('lockEnabled').checked,lockMode:parseInt(g('lockMode').value,10),showFov:g('showFov').checked,fovRadius:fov,smoothness:sm/100.0,minTargetDist:md,zoneStartPct:zs/100.0};"
+@"  g('v_wideFovScale').textContent=wf.toFixed(2)+'x';"
+@"  const s={lockEnabled:g('lockEnabled').checked,showQuickBtn:g('showQuickBtn').checked,aimHeightZ:parseFloat(g('aimHeight').value),lockMode:parseInt(g('lockMode').value,10),skipSelf:g('skipSelf').checked,showFov:g('showFov').checked,fovRadius:fov,smoothness:sm/100.0,minTargetDist:md,zoneStartPct:zs/100.0,wideFovEnabled:g('wideFovEnabled').checked,wideFovScale:wf};"
 @"  if(window.webkit&&webkit.messageHandlers.canxeloBridge){webkit.messageHandlers.canxeloBridge.postMessage({type:'state',data:s});}"
 @"}"
 @"function cmd(name){if(window.webkit&&webkit.messageHandlers.canxeloBridge){webkit.messageHandlers.canxeloBridge.postMessage({type:'cmd',name:name});}}"
 @"function g(id){return document.getElementById(id);}"
+@"window.setCanxeloLockChecked=function(v){const el=g('lockEnabled');if(el){el.checked=!!v;}};"
 @"window.setCanxeloLog=function(txt){const b=g('logbox');b.textContent=txt||'(trống)';b.scrollTop=b.scrollHeight;};"
 @"window.onCanxeloCopied=function(){const c=g('copyBtn');c.textContent='Đã Copy!';setTimeout(()=>{c.textContent='Copy Log';},1200);};"
 @"sync();"
@@ -264,20 +282,12 @@ static BOOL install_slot_swap(uintptr_t imageBase, RioSlotSpec spec, const char 
 
     uintptr_t curVal = (uintptr_t)(*slot);
     uintptr_t expectedSlotVal = (uintptr_t)expectedReal + (uintptr_t)spec.addend;
-    if (curVal != expectedSlotVal) {
-        [[CanxeloHost sharedHost] appendLog:[NSString stringWithFormat:@"[GL] %s +0x%lx skip cur=0x%lx exp=0x%lx",
-                                             symName, (unsigned long)spec.rva, (unsigned long)curVal, (unsigned long)expectedSlotVal]];
-        return NO;
-    }
+    if (curVal != expectedSlotVal) return NO;
 
     void *newSlotVal = (void *)((uintptr_t)hookFn + (uintptr_t)spec.addend);
     void *origSlotVal = NULL;
     kern_return_t kr = KERN_SUCCESS;
-    if (!write_got_slot(slot, newSlotVal, &origSlotVal, &kr)) {
-        [[CanxeloHost sharedHost] appendLog:[NSString stringWithFormat:@"[GL] %s +0x%lx vm_protect kr=%d",
-                                             symName, (unsigned long)spec.rva, kr]];
-        return NO;
-    }
+    if (!write_got_slot(slot, newSlotVal, &origSlotVal, &kr)) return NO;
 
     if (outRealFn && !*outRealFn) *outRealFn = expectedReal;
     if (gGotSwapCount < MAX_GOT_SWAPS) {
@@ -300,7 +310,7 @@ static void restore_all_got_swaps(void) {
 }
 
 // ============================================================================
-// OpenGL ES Render-Thread Target Collector, dlsym Interceptor & Uniform Discovery
+// OpenGL ES Render-Thread Wide FOV & 3D Head-Projected Target Collector
 // ============================================================================
 typedef struct {
     GLuint program;
@@ -319,7 +329,6 @@ static GLuint gCurrentProgram = 0;
 static void (*orig_glUseProgram)(GLuint program) = NULL;
 static void (*orig_glDrawElements)(GLenum mode, GLsizei count, GLenum type, const void *indices) = NULL;
 static void (*orig_glDrawArrays)(GLenum mode, GLint first, GLsizei count) = NULL;
-static int gDlsymGlLogs = 0;
 
 static os_unfair_lock gTargetLock = OS_UNFAIR_LOCK_INIT;
 static CanxeloTarget gPendingTargets[MAX_FRAME_TARGETS];
@@ -327,21 +336,12 @@ static int gPendingCount = 0;
 static CanxeloTarget gPublishedTargets[MAX_FRAME_TARGETS];
 static int gPublishedCount = 0;
 
-static GLfloat gLastProj[16] = {0};
-static GLfloat gLastView[16] = {0};
-static BOOL gHaveLastProj = NO;
-static BOOL gHaveLastView = NO;
-
 static volatile BOOL gCollectTargets = NO;
-static volatile float gScreenW = 844.0f;
-static volatile float gScreenH = 390.0f;
-static uint32_t gDiagFrames = 0;
-static uint32_t gDiagDrawEl = 0;
-static uint32_t gDiagDrawArr = 0;
-static uint32_t gDiagUseProg = 0;
-static uint32_t gDiagLastLoggedEl = 0;
-static uint32_t gDiagLastLoggedArr = 0;
-static uint32_t gDiagLogCount = 0;
+static volatile BOOL gWideFovEnabled = NO;
+static volatile float gWideFovScale  = 1.25f;
+static volatile float gAimHeightZ    = 0.72f;
+static volatile float gScreenW       = 844.0f;
+static volatile float gScreenH       = 390.0f;
 
 static const ProgUniformInfo *inspect_and_cache_program(GLuint program) {
     if (program == 0) return NULL;
@@ -364,7 +364,6 @@ static const ProgUniformInfo *inspect_and_cache_program(GLuint program) {
     GLint activeCount = 0;
     glGetProgramiv(program, GL_ACTIVE_UNIFORMS, &activeCount);
 
-    NSMutableString *summary = [NSMutableString string];
     GLint maxCheck = activeCount > 64 ? 64 : activeCount;
     for (GLint i = 0; i < maxCheck; i++) {
         GLchar uname[128] = {0};
@@ -375,11 +374,6 @@ static const ProgUniformInfo *inspect_and_cache_program(GLuint program) {
         if (len <= 0) continue;
 
         GLint loc = glGetUniformLocation(program, uname);
-        if (type == GL_FLOAT_MAT4 || type == GL_FLOAT_VEC4) {
-            if (summary.length < 180) {
-                [summary appendFormat:@" %s(%s*%d)", uname, (type == GL_FLOAT_MAT4 ? "m4" : "v4"), size];
-            }
-        }
         if (type == GL_FLOAT_MAT4) {
             if (strcasecmp(uname, "ProjMatrix") == 0 || strcasestr(uname, "Proj") != NULL) {
                 if (info.locProj < 0) info.locProj = loc;
@@ -400,52 +394,52 @@ static const ProgUniformInfo *inspect_and_cache_program(GLuint program) {
         }
     }
 
-    if (gProgCacheCount < 16 && summary.length > 0) {
-        [[CanxeloHost sharedHost] appendLog:[NSString stringWithFormat:@"[PROG %u]%@", program, summary]];
-    }
-
     gProgCache[gProgCacheCount] = info;
     return &gProgCache[gProgCacheCount++];
 }
 
-static void process_draw_call(GLsizei count) {
-    if (!gCollectTargets || gCurrentProgram == 0 || count < 12) return;
+static BOOL begin_draw_wide_fov(const ProgUniformInfo *info, GLfloat savedProj[16], GLfloat activeProj[16]) {
+    if (!info || info->locProj < 0) return NO;
+    glGetUniformfv(gCurrentProgram, info->locProj, savedProj);
+    memcpy(activeProj, savedProj, sizeof(GLfloat) * 16);
 
-    const ProgUniformInfo *info = inspect_and_cache_program(gCurrentProgram);
-    if (!info) return;
+    // Only widen 3D perspective matrices (proj[15] ~ 0 and |proj[11]| > 0.5); never touch 2D/HUD ortho matrices
+    if (gWideFovEnabled && gWideFovScale > 1.01f &&
+        fabsf(savedProj[15]) < 0.01f && fabsf(savedProj[11]) > 0.5f &&
+        fabsf(savedProj[0]) > 0.05f && fabsf(savedProj[5]) > 0.05f) {
+        float inv = 1.0f / gWideFovScale;
+        activeProj[0] *= inv;
+        activeProj[5] *= inv;
+        glUniformMatrix4fv(info->locProj, 1, GL_FALSE, activeProj);
+        return YES;
+    }
+    return NO;
+}
 
-    if (info->locProj >= 0) {
-        glGetUniformfv(gCurrentProgram, info->locProj, gLastProj);
-        gHaveLastProj = YES;
-    }
-    if (info->locView >= 0) {
-        glGetUniformfv(gCurrentProgram, info->locView, gLastView);
-        gHaveLastView = YES;
-    }
+static void collect_skinned_target(const ProgUniformInfo *info, const GLfloat proj[16]) {
+    if (!gCollectTargets || !info || info->locBones0 < 0 || info->locView < 0 || info->locProj < 0) return;
 
-    if (info->locBones0 < 0 || !gHaveLastProj || !gHaveLastView) {
-        return;
-    }
+    GLfloat view[16] = {0};
+    glGetUniformfv(gCurrentProgram, info->locView, view);
 
     GLfloat b0[4] = {0}, b1[4] = {0}, b2[4] = {0};
     glGetUniformfv(gCurrentProgram, info->locBones0, b0);
     if (info->locBones1 >= 0) glGetUniformfv(gCurrentProgram, info->locBones1, b1);
     if (info->locBones2 >= 0) glGetUniformfv(gCurrentProgram, info->locBones2, b2);
-    float wx = b0[3];
-    float wy = b1[3];
-    float wz = b2[3];
 
+    // Local position with 3D +Z height offset (GTA SA / RenderWare is Z-up: +0.72m places dot at character head)
+    float lx = b0[3];
+    float ly = b1[3];
+    float lz = b2[3] + gAimHeightZ;
+
+    float wx = lx, wy = ly, wz = lz;
     if (info->locObj >= 0) {
         GLfloat obj[16] = {0};
         glGetUniformfv(gCurrentProgram, info->locObj, obj);
-        float owx = obj[0] * wx + obj[4] * wy + obj[8]  * wz + obj[12];
-        float owy = obj[1] * wx + obj[5] * wy + obj[9]  * wz + obj[13];
-        float owz = obj[2] * wx + obj[6] * wy + obj[10] * wz + obj[14];
-        wx = owx; wy = owy; wz = owz;
+        wx = obj[0] * lx + obj[4] * ly + obj[8]  * lz + obj[12];
+        wy = obj[1] * lx + obj[5] * ly + obj[9]  * lz + obj[13];
+        wz = obj[2] * lx + obj[6] * ly + obj[10] * lz + obj[14];
     }
-
-    const GLfloat *view = gLastView;
-    const GLfloat *proj = gLastProj;
 
     float vx = view[0] * wx + view[4] * wy + view[8]  * wz + view[12];
     float vy = view[1] * wx + view[5] * wy + view[9]  * wz + view[13];
@@ -469,7 +463,7 @@ static void process_draw_call(GLsizei count) {
     for (int i = 0; i < gPendingCount; i++) {
         float dx = gPendingTargets[i].sx - sx;
         float dy = gPendingTargets[i].sy - sy;
-        if (dx * dx + dy * dy < 144.0f) return;
+        if (dx * dx + dy * dy < 196.0f) return;
     }
 
     if (gPendingCount < MAX_FRAME_TARGETS) {
@@ -485,41 +479,60 @@ static void on_gl_frame_present(void) {
         memcpy(gPublishedTargets, gPendingTargets, sizeof(CanxeloTarget) * (size_t)gPendingCount);
     }
     os_unfair_lock_unlock(&gTargetLock);
-
-    gDiagFrames++;
-    BOOL changed = (gDiagDrawEl != gDiagLastLoggedEl || gDiagDrawArr != gDiagLastLoggedArr);
-    if (gDiagLogCount < 16 && (gDiagFrames == 3 || (gDiagFrames % 180 == 0) || (changed && gDiagLastLoggedEl == 0 && gDiagLastLoggedArr == 0))) {
-        gDiagLastLoggedEl = gDiagDrawEl;
-        gDiagLastLoggedArr = gDiagDrawArr;
-        gDiagLogCount++;
-        [[CanxeloHost sharedHost] appendLog:[NSString stringWithFormat:@"[GL FRAME #%u] useProg=%u el=%u arr=%u tgts=%d",
-                                             gDiagFrames, gDiagUseProg, gDiagDrawEl, gDiagDrawArr, gPendingCount]];
-    }
     gPendingCount = 0;
 }
 
 static void hook_glUseProgram(GLuint program) {
     gCurrentProgram = program;
-    gDiagUseProg++;
     if (orig_glUseProgram) {
         orig_glUseProgram(program);
     }
 }
 
 static void hook_glDrawElements(GLenum mode, GLsizei count, GLenum type, const void *indices) {
-    gDiagDrawEl++;
+    BOOL needHook = (gCurrentProgram != 0 && (gWideFovEnabled || (gCollectTargets && count >= 12)));
+    const ProgUniformInfo *info = needHook ? inspect_and_cache_program(gCurrentProgram) : NULL;
+    GLfloat savedProj[16] = {0}, activeProj[16] = {0};
+    BOOL modifiedProj = NO;
+
+    if (info && info->locProj >= 0 && (gWideFovEnabled || (gCollectTargets && info->locBones0 >= 0))) {
+        modifiedProj = begin_draw_wide_fov(info, savedProj, activeProj);
+    }
+
     if (orig_glDrawElements) {
         orig_glDrawElements(mode, count, type, indices);
     }
-    process_draw_call(count);
+
+    if (modifiedProj) {
+        glUniformMatrix4fv(info->locProj, 1, GL_FALSE, savedProj);
+    }
+
+    if (gCollectTargets && count >= 12 && info && info->locBones0 >= 0) {
+        collect_skinned_target(info, activeProj);
+    }
 }
 
 static void hook_glDrawArrays(GLenum mode, GLint first, GLsizei count) {
-    gDiagDrawArr++;
+    BOOL needHook = (gCurrentProgram != 0 && (gWideFovEnabled || (gCollectTargets && count >= 12)));
+    const ProgUniformInfo *info = needHook ? inspect_and_cache_program(gCurrentProgram) : NULL;
+    GLfloat savedProj[16] = {0}, activeProj[16] = {0};
+    BOOL modifiedProj = NO;
+
+    if (info && info->locProj >= 0 && (gWideFovEnabled || (gCollectTargets && info->locBones0 >= 0))) {
+        modifiedProj = begin_draw_wide_fov(info, savedProj, activeProj);
+    }
+
     if (orig_glDrawArrays) {
         orig_glDrawArrays(mode, first, count);
     }
-    process_draw_call(count);
+
+    if (modifiedProj) {
+        glUniformMatrix4fv(info->locProj, 1, GL_FALSE, savedProj);
+    }
+
+    if (gCollectTargets && count >= 12 && info && info->locBones0 >= 0) {
+        collect_skinned_target(info, activeProj);
+    }
 }
 
 static void *hook_dlsym(void *handle, const char *symbol) {
@@ -527,36 +540,31 @@ static void *hook_dlsym(void *handle, const char *symbol) {
     if (symbol && res) {
         if (strcmp(symbol, "glUseProgram") == 0) {
             if (!orig_glUseProgram) orig_glUseProgram = (void (*)(GLuint))res;
-            [[CanxeloHost sharedHost] appendLog:@"[DLSYM] hooked glUseProgram"];
             return (void *)hook_glUseProgram;
         }
         if (strcmp(symbol, "glDrawElements") == 0) {
             if (!orig_glDrawElements) orig_glDrawElements = (void (*)(GLenum, GLsizei, GLenum, const void *))res;
-            [[CanxeloHost sharedHost] appendLog:@"[DLSYM] hooked glDrawElements"];
             return (void *)hook_glDrawElements;
         }
         if (strcmp(symbol, "glDrawArrays") == 0) {
             if (!orig_glDrawArrays) orig_glDrawArrays = (void (*)(GLenum, GLint, GLsizei))res;
-            [[CanxeloHost sharedHost] appendLog:@"[DLSYM] hooked glDrawArrays"];
             return (void *)hook_glDrawArrays;
-        }
-        if (strncmp(symbol, "gl", 2) == 0 && gDlsymGlLogs < 24) {
-            gDlsymGlLogs++;
-            [[CanxeloHost sharedHost] appendLog:[NSString stringWithFormat:@"[DLSYM] %s", symbol]];
         }
     }
     return res;
 }
 
 // ============================================================================
-// Overlay, Target Selection & Cumulative Camera Steering Host
+// Overlay, Quick Lock Button, Self-Filter & Sticky Camera Steering Host
 // ============================================================================
 @interface CanxeloHost ()
 @property (nonatomic, strong) UIButton *toggleButton;
+@property (nonatomic, strong) UIButton *quickLockButton;
 @property (nonatomic, strong) UIView *panelContainer;
 @property (nonatomic, strong) WKWebView *webView;
 @property (nonatomic, strong) CAShapeLayer *fovLayer;
-@property (nonatomic, strong) CAShapeLayer *reticleLayer;
+@property (nonatomic, strong) CAShapeLayer *reticleRingLayer;
+@property (nonatomic, strong) CAShapeLayer *reticleDotLayer;
 @property (nonatomic, strong) CADisplayLink *displayLink;
 @property (nonatomic, strong) id launchObserver;
 @property (nonatomic, strong) id terminateObserver;
@@ -586,14 +594,18 @@ static void *hook_dlsym(void *handle, const char *symbol) {
     if (self) {
         _logLines = [NSMutableArray array];
         _lockedTouchAnchors = [NSMapTable weakToStrongObjectsMapTable];
-        _state.lockEnabled   = NO;
-        _state.lockMode      = 2;
-        _state.zoneStartPct  = 0.50f;
-        _state.fovRadius     = 160.0f;
-        _state.smoothness    = 0.45f;
-        _state.minTargetDist = 3.5f;
-        _state.aimYOffset    = 0.0f;
-        _state.showFov       = YES;
+        _state.lockEnabled    = NO;
+        _state.lockMode       = 2;
+        _state.showQuickBtn   = YES;
+        _state.skipSelf       = YES;
+        _state.aimHeightZ     = 0.72f;
+        _state.zoneStartPct   = 0.45f;
+        _state.fovRadius      = 170.0f;
+        _state.smoothness     = 0.55f;
+        _state.minTargetDist  = 4.2f;
+        _state.showFov        = YES;
+        _state.wideFovEnabled = NO;
+        _state.wideFovScale   = 1.25f;
     }
     return self;
 }
@@ -624,6 +636,7 @@ static void *hook_dlsym(void *handle, const char *symbol) {
 - (BOOL)isCanxeloView:(UIView *)view {
     if (!view) return NO;
     if (self.toggleButton && (view == self.toggleButton || [view isDescendantOfView:self.toggleButton])) return YES;
+    if (self.quickLockButton && (view == self.quickLockButton || [view isDescendantOfView:self.quickLockButton])) return YES;
     if (self.panelContainer && (view == self.panelContainer || [view isDescendantOfView:self.panelContainer])) return YES;
     return NO;
 }
@@ -703,48 +716,38 @@ static void *hook_dlsym(void *handle, const char *symbol) {
         cmdPtr += lc->cmdsize;
     }
 
-    [self appendLog:[NSString stringWithFormat:@"[SCAN %s] useProg=%d drawEl=%d drawArr=%d",
-                     tag, hitUse, hitEl, hitArr]];
+    if (hitUse > 0 || hitEl > 0 || hitArr > 0) {
+        [self appendLog:[NSString stringWithFormat:@"[SCAN %s] useProg=%d drawEl=%d drawArr=%d",
+                         tag, hitUse, hitEl, hitArr]];
+    }
 }
 
 - (void)installRioGameSlots {
     if (self.glHooksActive) return;
     const struct mach_header_64 *mh = NULL;
-    if (![self findRioGameHeader:&mh slide:NULL] || !mh) {
-        [self appendLog:@"[GL] RioGame image not loaded at launch"];
-        return;
-    }
+    if (![self findRioGameHeader:&mh slide:NULL] || !mh) return;
     uintptr_t base = (uintptr_t)mh;
 
     int swapped = 0;
     void *dummyDlsym = NULL;
     for (size_t i = 0; i < sizeof(kRioDlsymSlots) / sizeof(kRioDlsymSlots[0]); i++) {
-        if (install_slot_swap(base, kRioDlsymSlots[i], "dlsym", (void *)hook_dlsym, &dummyDlsym)) {
-            swapped++;
-        }
+        if (install_slot_swap(base, kRioDlsymSlots[i], "dlsym", (void *)hook_dlsym, &dummyDlsym)) swapped++;
     }
     for (size_t i = 0; i < sizeof(kRioUseProgramSlots) / sizeof(kRioUseProgramSlots[0]); i++) {
         if (install_slot_swap(base, kRioUseProgramSlots[i], "glUseProgram",
-                              (void *)hook_glUseProgram, (void **)&orig_glUseProgram)) {
-            swapped++;
-        }
+                              (void *)hook_glUseProgram, (void **)&orig_glUseProgram)) swapped++;
     }
     for (size_t i = 0; i < sizeof(kRioDrawArraysSlots) / sizeof(kRioDrawArraysSlots[0]); i++) {
         if (install_slot_swap(base, kRioDrawArraysSlots[i], "glDrawArrays",
-                              (void *)hook_glDrawArrays, (void **)&orig_glDrawArrays)) {
-            swapped++;
-        }
+                              (void *)hook_glDrawArrays, (void **)&orig_glDrawArrays)) swapped++;
     }
     for (size_t i = 0; i < sizeof(kRioDrawElementsSlots) / sizeof(kRioDrawElementsSlots[0]); i++) {
         if (install_slot_swap(base, kRioDrawElementsSlots[i], "glDrawElements",
-                              (void *)hook_glDrawElements, (void **)&orig_glDrawElements)) {
-            swapped++;
-        }
+                              (void *)hook_glDrawElements, (void **)&orig_glDrawElements)) swapped++;
     }
 
     self.glHooksActive = (swapped > 0);
-    [self appendLog:[NSString stringWithFormat:@"[GL] Bound %d RioGame slots @ 0x%lx",
-                     swapped, (unsigned long)base]];
+    [self appendLog:[NSString stringWithFormat:@"[GL] Bound %d slots @ 0x%lx", swapped, (unsigned long)base]];
     [self scanRioGameWritableSegments:"init"];
 }
 
@@ -768,10 +771,10 @@ static void *hook_dlsym(void *handle, const char *symbol) {
         });
     }
 
-    // 2. Bind RioGame slots + scan writable tables immediately at launch
+    // 2. Bind RioGame GL slots + scan __DATA/__DATASTUB
     [self installRioGameSlots];
 
-    // 3. EAGLContext presentRenderbuffer: frame boundary (pure ObjC table swap)
+    // 3. EAGLContext presentRenderbuffer: frame boundary
     Class eaglCls = [EAGLContext class];
     SEL presentSel = @selector(presentRenderbuffer:);
     if (eaglCls && class_getInstanceMethod(eaglCls, presentSel)) {
@@ -782,7 +785,7 @@ static void *hook_dlsym(void *handle, const char *symbol) {
         });
     }
 
-    // 4. Touch steering & camera lock via UIWindow sendEvent: + UITouch locationInView: / previousLocationInView:
+    // 4. Touch steering & camera lock
     Class touchCls = [UITouch class];
     SEL locSel = @selector(locationInView:);
     SEL prevLocSel = @selector(previousLocationInView:);
@@ -822,10 +825,10 @@ static void *hook_dlsym(void *handle, const char *symbol) {
                                 CGFloat cx = win.bounds.size.width * 0.5f;
                                 CGFloat cy = win.bounds.size.height * 0.5f;
                                 CGFloat errX = host.currentTarget.sx - cx;
-                                CGFloat errY = (host.currentTarget.sy - host.state.aimYOffset) - cy;
+                                CGFloat errY = host.currentTarget.sy - cy;
                                 CGFloat sm = host.state.smoothness;
-                                CGFloat stepX = MAX(-24.0f, MIN(24.0f, errX * sm));
-                                CGFloat stepY = MAX(-24.0f, MIN(24.0f, errY * sm));
+                                CGFloat stepX = (fabs(errX) < 2.5) ? 0.0 : MAX(-32.0, MIN(32.0, errX * sm));
+                                CGFloat stepY = (fabs(errY) < 2.5) ? 0.0 : MAX(-32.0, MIN(32.0, errY * sm));
                                 a.prevSynthWin = a.synthWin;
                                 a.synthWin = CGPointMake(a.synthWin.x + stepX, a.synthWin.y + stepY);
                             }
@@ -901,7 +904,7 @@ static void *hook_dlsym(void *handle, const char *symbol) {
         });
     }
 
-    [self appendLog:@"[canxelo] Ready (v9 Scan + GOT + EAGL + Touch)"];
+    [self appendLog:@"[canxelo] Ready (v10 Head Lock + Self Filter + Wide FOV)"];
 }
 
 - (NSURL *)menuFileURL {
@@ -943,20 +946,21 @@ static void *hook_dlsym(void *handle, const char *symbol) {
     CGFloat h = win.bounds.size.height;
     gScreenW = (float)w;
     gScreenH = (float)h;
-
-    if (!self.glHooksActive && self.state.lockEnabled && self.state.lockMode == 2) {
-        [self installRioGameSlots];
-    }
+    gWideFovEnabled = self.state.wideFovEnabled;
+    gWideFovScale   = self.state.wideFovScale;
+    gAimHeightZ     = self.state.aimHeightZ;
 
     BOOL wantTargetLock = (self.state.lockEnabled && self.state.lockMode == 2);
     gCollectTargets = wantTargetLock;
 
     if (!wantTargetLock) {
         self.hasLockedTarget = NO;
+        [self updateQuickLockStyle:NO];
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
         self.fovLayer.hidden = YES;
-        self.reticleLayer.hidden = YES;
+        self.reticleRingLayer.hidden = YES;
+        self.reticleDotLayer.hidden = YES;
         [CATransaction commit];
         return;
     }
@@ -972,18 +976,42 @@ static void *hook_dlsym(void *handle, const char *symbol) {
 
     CGFloat cx = w * 0.5f;
     CGFloat cy = h * 0.5f;
-    CGFloat bestFov = self.state.fovRadius;
+
+    // Identify local player index (closest ped within 6.2m in lower-center camera orbit)
+    int selfIdx = -1;
+    if (self.state.skipSelf && count > 0) {
+        float closestDist = 6.2f;
+        for (int i = 0; i < count; i++) {
+            CanxeloTarget t = localTargets[i];
+            if (t.dist < closestDist && fabs(t.sx - cx) < w * 0.24 && t.sy > h * 0.34) {
+                closestDist = t.dist;
+                selfIdx = i;
+            }
+        }
+    }
+
+    CGFloat bestScore = 1e9;
     BOOL found = NO;
     CanxeloTarget bestTarget = {0};
 
     for (int i = 0; i < count; i++) {
+        if (i == selfIdx) continue;
         CanxeloTarget t = localTargets[i];
         if (t.dist < self.state.minTargetDist || t.dist > 140.0f) continue;
+
         CGFloat dx = t.sx - cx;
-        CGFloat dy = (t.sy - self.state.aimYOffset) - cy;
+        CGFloat dy = t.sy - cy;
         CGFloat d = hypot(dx, dy);
-        if (d <= bestFov) {
-            bestFov = d;
+        if (d > self.state.fovRadius) continue;
+
+        // Slight stickiness bonus (-35pt) for the currently locked target so reticle doesn't jitter between peds
+        CGFloat score = d;
+        if (self.hasLockedTarget) {
+            CGFloat pd = hypot(t.sx - self.currentTarget.sx, t.sy - self.currentTarget.sy);
+            if (pd < 42.0) score -= 35.0;
+        }
+        if (score < bestScore) {
+            bestScore = score;
             bestTarget = t;
             found = YES;
         }
@@ -991,6 +1019,7 @@ static void *hook_dlsym(void *handle, const char *symbol) {
 
     self.hasLockedTarget = found;
     if (found) self.currentTarget = bestTarget;
+    [self updateQuickLockStyle:found];
 
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
@@ -999,22 +1028,27 @@ static void *hook_dlsym(void *handle, const char *symbol) {
         UIBezierPath *fovPath = [UIBezierPath bezierPathWithOvalInRect:CGRectMake(cx - r, cy - r, r * 2.0, r * 2.0)];
         self.fovLayer.path = fovPath.CGPath;
         self.fovLayer.strokeColor = found
-            ? [UIColor colorWithRed:0.13 green:0.77 blue:0.37 alpha:0.65].CGColor
-            : [UIColor colorWithRed:0.22 green:0.74 blue:0.97 alpha:0.45].CGColor;
+            ? [UIColor colorWithRed:0.13 green:0.85 blue:0.42 alpha:0.70].CGColor
+            : [UIColor colorWithRed:0.22 green:0.74 blue:0.97 alpha:0.42].CGColor;
         self.fovLayer.hidden = NO;
 
         if (found) {
             CGFloat tx = bestTarget.sx;
-            CGFloat ty = bestTarget.sy - self.state.aimYOffset;
-            UIBezierPath *retPath = [UIBezierPath bezierPathWithOvalInRect:CGRectMake(tx - 6.0, ty - 6.0, 12.0, 12.0)];
-            self.reticleLayer.path = retPath.CGPath;
-            self.reticleLayer.hidden = NO;
+            CGFloat ty = bestTarget.sy;
+            UIBezierPath *ringPath = [UIBezierPath bezierPathWithOvalInRect:CGRectMake(tx - 9.0, ty - 9.0, 18.0, 18.0)];
+            UIBezierPath *dotPath  = [UIBezierPath bezierPathWithOvalInRect:CGRectMake(tx - 3.5, ty - 3.5, 7.0, 7.0)];
+            self.reticleRingLayer.path = ringPath.CGPath;
+            self.reticleDotLayer.path  = dotPath.CGPath;
+            self.reticleRingLayer.hidden = NO;
+            self.reticleDotLayer.hidden  = NO;
         } else {
-            self.reticleLayer.hidden = YES;
+            self.reticleRingLayer.hidden = YES;
+            self.reticleDotLayer.hidden  = YES;
         }
     } else {
         self.fovLayer.hidden = YES;
-        self.reticleLayer.hidden = YES;
+        self.reticleRingLayer.hidden = YES;
+        self.reticleDotLayer.hidden = YES;
     }
     [CATransaction commit];
 }
@@ -1044,14 +1078,23 @@ static void *hook_dlsym(void *handle, const char *symbol) {
     [hostWindow.layer addSublayer:fov];
     self.fovLayer = fov;
 
-    CAShapeLayer *ret = [CAShapeLayer layer];
-    ret.fillColor = [UIColor colorWithRed:0.13 green:0.77 blue:0.37 alpha:0.35].CGColor;
-    ret.strokeColor = [UIColor colorWithRed:0.53 green:0.94 blue:0.67 alpha:0.95].CGColor;
-    ret.lineWidth = 1.5;
-    ret.zPosition = 9991.0;
-    ret.hidden = YES;
-    [hostWindow.layer addSublayer:ret];
-    self.reticleLayer = ret;
+    CAShapeLayer *ring = [CAShapeLayer layer];
+    ring.fillColor = [UIColor colorWithRed:0.08 green:0.95 blue:0.45 alpha:0.22].CGColor;
+    ring.strokeColor = [UIColor colorWithRed:0.20 green:1.00 blue:0.55 alpha:0.98].CGColor;
+    ring.lineWidth = 2.0;
+    ring.zPosition = 9991.0;
+    ring.hidden = YES;
+    [hostWindow.layer addSublayer:ring];
+    self.reticleRingLayer = ring;
+
+    CAShapeLayer *dot = [CAShapeLayer layer];
+    dot.fillColor = [UIColor colorWithRed:0.20 green:1.00 blue:0.55 alpha:1.0].CGColor;
+    dot.strokeColor = [UIColor colorWithWhite:0.0 alpha:0.85].CGColor;
+    dot.lineWidth = 1.0;
+    dot.zPosition = 9992.0;
+    dot.hidden = YES;
+    [hostWindow.layer addSublayer:dot];
+    self.reticleDotLayer = dot;
 
     CADisplayLink *dl = [CADisplayLink displayLinkWithTarget:self selector:@selector(onDisplayTick:)];
     [dl addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
@@ -1071,10 +1114,25 @@ static void *hook_dlsym(void *handle, const char *symbol) {
     btn.layer.borderColor = [UIColor colorWithRed:0.22 green:0.74 blue:0.97 alpha:0.60].CGColor;
     btn.layer.zPosition = 9999.0;
     [btn addTarget:self action:@selector(togglePanel) forControlEvents:UIControlEventTouchUpInside];
-    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleDrag:)];
-    [btn addGestureRecognizer:pan];
+    [btn addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleDrag:)]];
     [hostWindow addSubview:btn];
     self.toggleButton = btn;
+
+    // Quick floating LOCK pill button right next to canxelo pill
+    UIButton *qbtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    qbtn.frame = CGRectMake(startX + kToggleWidth + 8.0, startY, kQuickLockWidth, kQuickLockHeight);
+    [qbtn setTitle:@"LOCK" forState:UIControlStateNormal];
+    [qbtn setTitleColor:[UIColor colorWithRed:0.70 green:0.77 blue:0.86 alpha:1.0] forState:UIControlStateNormal];
+    qbtn.titleLabel.font = [UIFont boldSystemFontOfSize:12.0];
+    qbtn.backgroundColor = [UIColor colorWithRed:0.08 green:0.10 blue:0.14 alpha:0.90];
+    qbtn.layer.cornerRadius = kQuickLockHeight / 2.0;
+    qbtn.layer.borderWidth = 1.2;
+    qbtn.layer.borderColor = [UIColor colorWithRed:0.40 green:0.48 blue:0.58 alpha:0.65].CGColor;
+    qbtn.layer.zPosition = 9999.0;
+    [qbtn addTarget:self action:@selector(toggleQuickLock) forControlEvents:UIControlEventTouchUpInside];
+    [qbtn addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleDrag:)]];
+    [hostWindow addSubview:qbtn];
+    self.quickLockButton = qbtn;
 
     CGFloat pw = MIN(kPanelWidth, bounds.size.width - kSafeMargin * 2.0);
     CGFloat ph = MIN(kPanelHeight, bounds.size.height - kSafeMargin * 2.0);
@@ -1106,8 +1164,7 @@ static void *hook_dlsym(void *handle, const char *symbol) {
     [closeBtn addTarget:self action:@selector(togglePanel) forControlEvents:UIControlEventTouchUpInside];
     [dragBar addSubview:closeBtn];
 
-    UIPanGestureRecognizer *panelPan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePanelDrag:)];
-    [dragBar addGestureRecognizer:panelPan];
+    [dragBar addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePanelDrag:)]];
     [panel addSubview:dragBar];
 
     WKWebViewConfiguration *cfg = [[WKWebViewConfiguration alloc] init];
@@ -1123,6 +1180,40 @@ static void *hook_dlsym(void *handle, const char *symbol) {
     self.panelContainer = panel;
 
     [self reloadMenu];
+}
+
+- (void)toggleQuickLock {
+    CanxeloState st = self.state;
+    st.lockEnabled = !st.lockEnabled;
+    self.state = st;
+    if (!st.lockEnabled) {
+        @synchronized (self.lockedTouchAnchors) {
+            [self.lockedTouchAnchors removeAllObjects];
+        }
+    }
+    [self updatePillStyle];
+    [self updateQuickLockStyle:self.hasLockedTarget];
+    NSString *js = [NSString stringWithFormat:@"window.setCanxeloLockChecked && window.setCanxeloLockChecked(%@);",
+                    st.lockEnabled ? @"true" : @"false"];
+    [self.webView evaluateJavaScript:js completionHandler:nil];
+}
+
+- (void)updateQuickLockStyle:(BOOL)lockedTarget {
+    if (!self.quickLockButton) return;
+    self.quickLockButton.hidden = !self.state.showQuickBtn;
+    if (!self.state.lockEnabled) {
+        self.quickLockButton.layer.borderColor = [UIColor colorWithRed:0.40 green:0.48 blue:0.58 alpha:0.65].CGColor;
+        [self.quickLockButton setTitleColor:[UIColor colorWithRed:0.70 green:0.77 blue:0.86 alpha:1.0] forState:UIControlStateNormal];
+        self.quickLockButton.backgroundColor = [UIColor colorWithRed:0.08 green:0.10 blue:0.14 alpha:0.90];
+    } else if (lockedTarget) {
+        self.quickLockButton.layer.borderColor = [UIColor colorWithRed:0.13 green:0.92 blue:0.45 alpha:1.0].CGColor;
+        [self.quickLockButton setTitleColor:[UIColor colorWithRed:0.58 green:1.00 blue:0.72 alpha:1.0] forState:UIControlStateNormal];
+        self.quickLockButton.backgroundColor = [UIColor colorWithRed:0.05 green:0.24 blue:0.13 alpha:0.92];
+    } else {
+        self.quickLockButton.layer.borderColor = [UIColor colorWithRed:0.22 green:0.74 blue:0.97 alpha:0.90].CGColor;
+        [self.quickLockButton setTitleColor:[UIColor colorWithRed:0.49 green:0.83 blue:0.99 alpha:1.0] forState:UIControlStateNormal];
+        self.quickLockButton.backgroundColor = [UIColor colorWithRed:0.06 green:0.16 blue:0.24 alpha:0.92];
+    }
 }
 
 - (void)updatePillStyle {
@@ -1151,26 +1242,29 @@ static void *hook_dlsym(void *handle, const char *symbol) {
         NSDictionary *d = body[@"data"];
         if ([d isKindOfClass:[NSDictionary class]]) {
             CanxeloState st = self.state;
-            st.lockEnabled   = [d[@"lockEnabled"] boolValue];
-            st.lockMode      = [d[@"lockMode"] intValue];
-            st.showFov       = d[@"showFov"] ? [d[@"showFov"] boolValue] : YES;
-            st.fovRadius     = MAX(40.0f, MIN(400.0f, [d[@"fovRadius"] floatValue]));
-            st.smoothness    = MAX(0.05f, MIN(1.00f, [d[@"smoothness"] floatValue]));
-            st.minTargetDist = MAX(1.0f, MIN(12.0f, [d[@"minTargetDist"] floatValue]));
-            st.zoneStartPct  = MAX(0.20f, MIN(0.85f, [d[@"zoneStartPct"] floatValue]));
+            st.lockEnabled    = [d[@"lockEnabled"] boolValue];
+            st.showQuickBtn   = d[@"showQuickBtn"] ? [d[@"showQuickBtn"] boolValue] : YES;
+            st.aimHeightZ     = d[@"aimHeightZ"] ? MAX(-0.5f, MIN(1.4f, [d[@"aimHeightZ"] floatValue])) : 0.72f;
+            st.lockMode       = [d[@"lockMode"] intValue];
+            st.skipSelf       = d[@"skipSelf"] ? [d[@"skipSelf"] boolValue] : YES;
+            st.showFov        = d[@"showFov"] ? [d[@"showFov"] boolValue] : YES;
+            st.fovRadius      = MAX(40.0f, MIN(400.0f, [d[@"fovRadius"] floatValue]));
+            st.smoothness     = MAX(0.05f, MIN(1.00f, [d[@"smoothness"] floatValue]));
+            st.minTargetDist  = MAX(1.5f, MIN(12.0f, [d[@"minTargetDist"] floatValue]));
+            st.zoneStartPct   = MAX(0.20f, MIN(0.85f, [d[@"zoneStartPct"] floatValue]));
+            st.wideFovEnabled = [d[@"wideFovEnabled"] boolValue];
+            st.wideFovScale   = MAX(1.00f, MIN(1.60f, [d[@"wideFovScale"] floatValue]));
             self.state = st;
 
-            if (st.lockEnabled && st.lockMode == 2) {
-                [self scanRioGameWritableSegments:"lockOn"];
-            }
             if (!st.lockEnabled) {
                 @synchronized (self.lockedTouchAnchors) {
                     [self.lockedTouchAnchors removeAllObjects];
                 }
             }
             [self updatePillStyle];
-            [self appendLog:[NSString stringWithFormat:@"[LOCK] en=%d mode=%d fov=%.0f sm=%.0f%% min=%.1fm",
-                             st.lockEnabled, st.lockMode, st.fovRadius, st.smoothness * 100.0f, st.minTargetDist]];
+            [self updateQuickLockStyle:self.hasLockedTarget];
+            [self appendLog:[NSString stringWithFormat:@"[STATE] lock=%d z=+%.2f self=%d wide=%d(%.2fx)",
+                             st.lockEnabled, st.aimHeightZ, st.skipSelf, st.wideFovEnabled, st.wideFovScale]];
         }
     } else if ([type isEqualToString:@"cmd"]) {
         NSString *name = body[@"name"];
@@ -1210,6 +1304,7 @@ static void *hook_dlsym(void *handle, const char *symbol) {
     if (willShow) {
         [self.panelContainer.superview bringSubviewToFront:self.panelContainer];
         [self.toggleButton.superview bringSubviewToFront:self.toggleButton];
+        [self.quickLockButton.superview bringSubviewToFront:self.quickLockButton];
     }
 }
 
@@ -1240,12 +1335,15 @@ static void *hook_dlsym(void *handle, const char *symbol) {
 
 - (void)teardown {
     gCollectTargets = NO;
+    gWideFovEnabled = NO;
     [self.displayLink invalidate];
     self.displayLink = nil;
     [self.fovLayer removeFromSuperlayer];
-    [self.reticleLayer removeFromSuperlayer];
+    [self.reticleRingLayer removeFromSuperlayer];
+    [self.reticleDotLayer removeFromSuperlayer];
     self.fovLayer = nil;
-    self.reticleLayer = nil;
+    self.reticleRingLayer = nil;
+    self.reticleDotLayer = nil;
 
     restore_all_got_swaps();
     restore_all_table_swaps();
@@ -1265,9 +1363,11 @@ static void *hook_dlsym(void *handle, const char *symbol) {
     [self.webView.configuration.userContentController removeScriptMessageHandlerForName:@"canxeloBridge"];
     [self.webView stopLoading];
     [self.panelContainer removeFromSuperview];
+    [self.quickLockButton removeFromSuperview];
     [self.toggleButton removeFromSuperview];
     self.webView = nil;
     self.panelContainer = nil;
+    self.quickLockButton = nil;
     self.toggleButton = nil;
     self.installed = NO;
 }
