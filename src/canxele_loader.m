@@ -1,13 +1,16 @@
 // C:\Users\xin chao\.gemini\antigravity\scratch\canxele_riorise\src\canxele_loader.m
 // Objective-C / canxele_loader.m / iOS 15.6+ / arm64 / target: com.novabits.riorise (RioRise 4.18.4 / 2.12.3)
-// Resident UI + bridge stage: glassmorphic "canxelo" menu, live native FOV ring, RioGame slide resolver,
-// stderr/dlopen diagnostic probe, hot-reload from Documents/canxelo/menu.html. Zero CydiaSubstrate, zero RWX.
+// Resident UI + diagnostic probe stage: clean "canxelo" glassmorphic menu, live FOV ring,
+// ObjC table-swap probes on FLTFirebaseCrashlyticsPlugin, FIRCrashlytics, SentrySDK,
+// JailbreakRootDetectionPlugin, NSURLSession + stdout/stderr capture. Zero CydiaSubstrate, zero RWX.
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <WebKit/WebKit.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <QuartzCore/QuartzCore.h>
+#import <objc/runtime.h>
+#import <objc/message.h>
 #import <mach-o/dyld.h>
 #import <dlfcn.h>
 #import <unistd.h>
@@ -18,13 +21,15 @@
 static NSString * const kBrandName          = @"canxelo";
 static NSString * const kDirName            = @"canxelo";
 static NSString * const kMenuFileName       = @"menu.html";
+static NSString * const kDebugLogFileName   = @"canxelo_debug.log";
+static NSString * const kMenuVersionMarker  = @"<!-- canxelo-v3 -->";
 static const NSTimeInterval kAttachDelaySec = 2.0;
 static const CGFloat kToggleWidth           = 88.0;
 static const CGFloat kToggleHeight          = 34.0;
-static const CGFloat kPanelWidth            = 420.0;
-static const CGFloat kPanelHeight           = 300.0;
+static const CGFloat kPanelWidth            = 430.0;
+static const CGFloat kPanelHeight           = 310.0;
 static const CGFloat kSafeMargin            = 12.0;
-static const NSUInteger kMaxLogLines        = 80;
+static const NSUInteger kMaxLogLines        = 200;
 
 // RioGame.framework (RioRise 4.18.4 / build 41012, arm64 stripped)
 // FILL: kRvaViewMatrix -- dump 4x4 float view-projection matrix RVA in RioGame via IDA/Ghidra (RenderWare RwCamera)
@@ -53,6 +58,7 @@ typedef struct {
 // Built-in "canxelo" menu HTML (clean, zero third-party branding)
 // ============================================================================
 static NSString * const kDefaultMenuHTML =
+@"<!-- canxelo-v3 -->"
 @"<!doctype html><html lang='vi'><head><meta charset='utf-8'>"
 @"<meta name='viewport' content='width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no'>"
 @"<style>"
@@ -78,9 +84,9 @@ static NSString * const kDefaultMenuHTML =
 @"input[type=range]{-webkit-appearance:none;width:130px;height:4px;border-radius:4px;background:#475569;outline:none;}"
 @"input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:16px;height:16px;border-radius:50%;background:#ffffff;border:2px solid #0ea5e9;}"
 @"select{background:rgba(30,36,46,0.95);color:#38bdf8;border:1px solid rgba(56,189,248,0.35);border-radius:7px;padding:5px 10px;font-size:12px;font-weight:600;outline:none;}"
-@".btnrow{display:flex;gap:8px;}"
-@".btn{flex:1;padding:8px;border-radius:8px;border:1px solid rgba(56,189,248,0.4);background:rgba(14,165,233,0.18);color:#e0f2fe;font-weight:700;font-size:12px;}"
-@".logbox{background:rgba(10,13,18,0.92);border:1px solid rgba(255,255,255,0.08);border-radius:8px;padding:8px;font-family:ui-monospace,Menlo,monospace;font-size:10.5px;color:#93c5fd;white-space:pre-wrap;word-break:break-all;max-height:145px;overflow-y:auto;user-select:text;-webkit-user-select:text;}"
+@".btnrow{display:flex;gap:6px;}"
+@".btn{flex:1;padding:7px 6px;border-radius:8px;border:1px solid rgba(56,189,248,0.4);background:rgba(14,165,233,0.18);color:#e0f2fe;font-weight:700;font-size:11.5px;}"
+@".logbox{background:rgba(10,13,18,0.94);border:1px solid rgba(255,255,255,0.08);border-radius:8px;padding:8px;font-family:ui-monospace,Menlo,monospace;font-size:10px;line-height:1.35;color:#93c5fd;white-space:pre-wrap;word-break:break-all;height:165px;overflow-y:auto;user-select:text;-webkit-user-select:text;}"
 @"</style></head><body>"
 @"<div class='tabs'>"
 @"  <span class='brand'>canxelo</span>"
@@ -108,7 +114,11 @@ static NSString * const kDefaultMenuHTML =
 @"  </div>"
 @"  <div class='pane' id='p2'>"
 @"    <div class='sec'>CANXELO</div>"
-@"    <div class='btnrow'><button class='btn' onclick='cmd(\"reload\")'>Reload Menu</button><button class='btn' onclick='cmd(\"refreshLog\")'>Cập nhật Log</button></div>"
+@"    <div class='btnrow'>"
+@"      <button class='btn' onclick='cmd(\"reload\")'>Reload</button>"
+@"      <button class='btn' onclick='cmd(\"refreshLog\")'>Cập nhật Log</button>"
+@"      <button class='btn' id='copyBtn' onclick='cmd(\"copyLog\")'>Copy Log</button>"
+@"    </div>"
 @"    <div class='logbox' id='logbox'>...</div>"
 @"  </div>"
 @"</div>"
@@ -117,12 +127,57 @@ static NSString * const kDefaultMenuHTML =
 @"function sync(){const s={espEnabled:g('espEnabled').checked,aimEnabled:g('aimEnabled').checked,aimMaxLock:g('aimMaxLock').checked,aimFovRadius:parseFloat(g('aimFovRadius').value),aimBone:parseInt(g('aimBone').value,10),aimHeight:parseFloat(g('aimHeight').value),speedEnabled:g('speedEnabled').checked,speedScale:parseFloat(g('speedScale').value),povEnabled:g('povEnabled').checked,povValue:parseFloat(g('povValue').value)};g('v_aimFovRadius').textContent=s.aimFovRadius.toFixed(0);g('v_aimHeight').textContent=s.aimHeight.toFixed(2);g('v_speedScale').textContent=s.speedScale.toFixed(1)+'x';g('v_povValue').textContent=s.povValue.toFixed(0);if(window.webkit&&webkit.messageHandlers.canxeloBridge){webkit.messageHandlers.canxeloBridge.postMessage({type:'state',data:s});}}"
 @"function cmd(name){if(window.webkit&&webkit.messageHandlers.canxeloBridge){webkit.messageHandlers.canxeloBridge.postMessage({type:'cmd',name:name});}}"
 @"function g(id){return document.getElementById(id);}"
-@"window.setCanxeloLog=function(txt){g('logbox').textContent=txt||'(trống)';};"
+@"window.setCanxeloLog=function(txt){const b=g('logbox');b.textContent=txt||'(trống)';b.scrollTop=b.scrollHeight;};"
+@"window.onCanxeloCopied=function(){const c=g('copyBtn');c.textContent='Đã Copy!';setTimeout(()=>{c.textContent='Copy Log';},1200);};"
 @"sync();"
 @"</script></body></html>";
 
 // ============================================================================
-// Diagnostic stderr capture + RioGame / ResourceManager probe
+// Saved IMP slots for clean table-swap reverse path
+// ============================================================================
+typedef struct {
+    Class cls;
+    SEL sel;
+    IMP origImp;
+    BOOL isClassMethod;
+} SwizzleRecord;
+
+static SwizzleRecord gSwizzles[16];
+static int gSwizzleCount = 0;
+
+static IMP install_table_swap(Class cls, SEL sel, BOOL isClassMethod, id blockImpl) {
+    if (!cls || !sel || !blockImpl) return NULL;
+    Method m = isClassMethod ? class_getClassMethod(cls, sel) : class_getInstanceMethod(cls, sel);
+    if (!m) return NULL;
+    IMP orig = method_getImplementation(m);
+    IMP rep = imp_implementationWithBlock(blockImpl);
+    if (!rep) return NULL;
+    method_setImplementation(m, rep);
+    if (gSwizzleCount < 16) {
+        gSwizzles[gSwizzleCount++] = (SwizzleRecord){ cls, sel, orig, isClassMethod };
+    }
+    return orig;
+}
+
+static void restore_all_table_swaps(void) {
+    for (int i = gSwizzleCount - 1; i >= 0; i--) {
+        SwizzleRecord r = gSwizzles[i];
+        Method m = r.isClassMethod ? class_getClassMethod(r.cls, r.sel) : class_getInstanceMethod(r.cls, r.sel);
+        if (m && r.origImp) {
+            method_setImplementation(m, r.origImp);
+        }
+    }
+    gSwizzleCount = 0;
+}
+
+static NSString *safe_truncate(NSString *s, NSUInteger maxLen) {
+    if (!s) return @"(nil)";
+    if (s.length <= maxLen) return s;
+    return [[s substringToIndex:maxLen] stringByAppendingString:@"..."];
+}
+
+// ============================================================================
+// Overlay + Probe Host
 // ============================================================================
 @interface CanxeleOverlayHost : NSObject <WKScriptMessageHandler>
 @property (nonatomic, strong) UIButton *toggleButton;
@@ -134,9 +189,11 @@ static NSString * const kDefaultMenuHTML =
 @property (nonatomic, strong) id terminateObserver;
 @property (nonatomic, strong) NSMutableArray<NSString *> *logLines;
 @property (nonatomic, strong) dispatch_source_t stderrSource;
-@property (nonatomic, assign) int stderrPipeRead;
+@property (nonatomic, strong) dispatch_source_t stdoutSource;
 @property (nonatomic, assign) int savedStderrFd;
+@property (nonatomic, assign) int savedStdoutFd;
 @property (nonatomic, assign) BOOL installed;
+@property (nonatomic, assign) BOOL probesInstalled;
 @property (nonatomic, assign) uintptr_t rioGameSlide;
 @property (nonatomic, assign) CanxeleState state;
 @end
@@ -156,8 +213,8 @@ static NSString * const kDefaultMenuHTML =
     self = [super init];
     if (self) {
         _logLines = [NSMutableArray array];
-        _stderrPipeRead = -1;
         _savedStderrFd = -1;
+        _savedStdoutFd = -1;
         _state.aimFovRadius = 90.0f;
         _state.speedScale = 1.0f;
         _state.povValue = 75.0f;
@@ -165,18 +222,222 @@ static NSString * const kDefaultMenuHTML =
     return self;
 }
 
+- (NSURL *)canxeloDirURL {
+    NSArray<NSURL *> *docs = [[NSFileManager defaultManager] URLsForDirectory:NSDocumentDirectory
+                                                                    inDomains:NSUserDomainMask];
+    NSURL *docRoot = docs.firstObject;
+    if (!docRoot) return nil;
+    NSURL *dirURL = [docRoot URLByAppendingPathComponent:kDirName isDirectory:YES];
+    [[NSFileManager defaultManager] createDirectoryAtURL:dirURL
+                             withIntermediateDirectories:YES
+                                              attributes:nil
+                                                   error:nil];
+    return dirURL;
+}
+
 - (void)appendLog:(NSString *)line {
     if (!line.length) return;
+    // Filter out noisy TikTok telemetry spam so real errors stay visible
+    if ([line containsString:@"[TikTok]"] || [line containsString:@"[TikTokAppEventQueue]"]) {
+        return;
+    }
+    NSString *entry = safe_truncate(line, 500);
     @synchronized (self.logLines) {
-        [self.logLines addObject:line];
+        [self.logLines addObject:entry];
         while (self.logLines.count > kMaxLogLines) {
             [self.logLines removeObjectAtIndex:0];
         }
     }
+    // Mirror log to Documents/canxelo/canxelo_debug.log asynchronously
+    NSURL *dir = [self canxeloDirURL];
+    if (dir) {
+        NSURL *logURL = [dir URLByAppendingPathComponent:kDebugLogFileName];
+        NSData *data = [[entry stringByAppendingString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding];
+        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
+            if (![[NSFileManager defaultManager] fileExistsAtPath:logURL.path]) {
+                [data writeToURL:logURL atomically:YES];
+            } else {
+                NSFileHandle *fh = [NSFileHandle fileHandleForWritingToURL:logURL error:nil];
+                if (fh) {
+                    [fh seekToEndOfFile];
+                    [fh writeData:data];
+                    [fh closeFile];
+                }
+            }
+        });
+    }
+}
+
+- (void)installRuntimeProbes {
+    if (self.probesInstalled) return;
+    self.probesInstalled = YES;
+
+    // 1. Probe FLTFirebaseCrashlyticsPlugin handleMethodCall:result:
+    //    Captures Flutter CrashlyticsTalkerObserver / Dio / ResourcesManager / fileListFetchError!
+    Class fltCrashCls = objc_getClass("FLTFirebaseCrashlyticsPlugin");
+    SEL handleSel = NSSelectorFromString(@"handleMethodCall:result:");
+    if (fltCrashCls && class_getInstanceMethod(fltCrashCls, handleSel)) {
+        __block IMP orig = NULL;
+        orig = install_table_swap(fltCrashCls, handleSel, NO, ^(id selfObj, id call, void (^result)(id)) {
+            @try {
+                SEL mSel = NSSelectorFromString(@"method");
+                SEL aSel = NSSelectorFromString(@"arguments");
+                NSString *mName = [call respondsToSelector:mSel] ? ((id (*)(id, SEL))objc_msgSend)(call, mSel) : @"?";
+                id args = [call respondsToSelector:aSel] ? ((id (*)(id, SEL))objc_msgSend)(call, aSel) : nil;
+                if ([mName containsString:@"recordError"] || [mName containsString:@"log"]) {
+                    [[CanxeleOverlayHost sharedHost] appendLog:
+                        [NSString stringWithFormat:@"[FLUTTER-ERR] %@ -> %@", mName, safe_truncate([args description], 420)]];
+                }
+            } @catch (__unused NSException *e) {}
+            if (orig) {
+                ((void (*)(id, SEL, id, void (^)(id)))orig)(selfObj, handleSel, call, result);
+            }
+        });
+        [self appendLog:@"[PROBE] FLTFirebaseCrashlyticsPlugin: hooked"];
+    }
+
+    // 2. Probe FIRCrashlytics log: / recordError: / recordExceptionModel:
+    Class firCrashCls = objc_getClass("FIRCrashlytics");
+    if (firCrashCls) {
+        SEL logSel = NSSelectorFromString(@"log:");
+        if (class_getInstanceMethod(firCrashCls, logSel)) {
+            __block IMP orig = NULL;
+            orig = install_table_swap(firCrashCls, logSel, NO, ^(id selfObj, NSString *msg) {
+                [[CanxeleOverlayHost sharedHost] appendLog:[NSString stringWithFormat:@"[CRASH-LOG] %@", safe_truncate(msg, 420)]];
+                if (orig) ((void (*)(id, SEL, NSString *))orig)(selfObj, logSel, msg);
+            });
+        }
+        SEL recErrSel = NSSelectorFromString(@"recordError:");
+        if (class_getInstanceMethod(firCrashCls, recErrSel)) {
+            __block IMP orig = NULL;
+            orig = install_table_swap(firCrashCls, recErrSel, NO, ^(id selfObj, NSError *err) {
+                [[CanxeleOverlayHost sharedHost] appendLog:[NSString stringWithFormat:@"[CRASH-ERR] %@", safe_truncate(err.description, 420)]];
+                if (orig) ((void (*)(id, SEL, NSError *))orig)(selfObj, recErrSel, err);
+            });
+        }
+        SEL recExSel = NSSelectorFromString(@"recordExceptionModel:");
+        if (class_getInstanceMethod(firCrashCls, recExSel)) {
+            __block IMP orig = NULL;
+            orig = install_table_swap(firCrashCls, recExSel, NO, ^(id selfObj, id model) {
+                [[CanxeleOverlayHost sharedHost] appendLog:[NSString stringWithFormat:@"[CRASH-EX] %@", safe_truncate([model description], 420)]];
+                if (orig) ((void (*)(id, SEL, id))orig)(selfObj, recExSel, model);
+            });
+        }
+    }
+
+    // 3. Probe SentrySDK +captureError: and +captureEvent:
+    Class sentryCls = objc_getClass("SentrySDK");
+    if (sentryCls) {
+        SEL capErrSel = NSSelectorFromString(@"captureError:");
+        if (class_getClassMethod(sentryCls, capErrSel)) {
+            __block IMP orig = NULL;
+            orig = install_table_swap(sentryCls, capErrSel, YES, ^(id selfCls, NSError *err) {
+                [[CanxeleOverlayHost sharedHost] appendLog:[NSString stringWithFormat:@"[SENTRY-ERR] %@", safe_truncate(err.description, 420)]];
+                return orig ? ((id (*)(id, SEL, NSError *))orig)(selfCls, capErrSel, err) : nil;
+            });
+        }
+        SEL capEvSel = NSSelectorFromString(@"captureEvent:");
+        if (class_getClassMethod(sentryCls, capEvSel)) {
+            __block IMP orig = NULL;
+            orig = install_table_swap(sentryCls, capEvSel, YES, ^(id selfCls, id ev) {
+                [[CanxeleOverlayHost sharedHost] appendLog:[NSString stringWithFormat:@"[SENTRY-EV] %@", safe_truncate([ev description], 420)]];
+                return orig ? ((id (*)(id, SEL, id))orig)(selfCls, capEvSel, ev) : nil;
+            });
+        }
+    }
+
+    // 4. Probe JailbreakRootDetectionPlugin handleMethodCall:result:
+    Class jbCls = objc_getClass("_TtC24jailbreak_root_detection28JailbreakRootDetectionPlugin");
+    if (jbCls && class_getInstanceMethod(jbCls, handleSel)) {
+        __block IMP orig = NULL;
+        orig = install_table_swap(jbCls, handleSel, NO, ^(id selfObj, id call, void (^result)(id)) {
+            SEL mSel = NSSelectorFromString(@"method");
+            NSString *mName = [call respondsToSelector:mSel] ? ((id (*)(id, SEL))objc_msgSend)(call, mSel) : @"?";
+            void (^wrappedResult)(id) = ^(id res) {
+                [[CanxeleOverlayHost sharedHost] appendLog:
+                    [NSString stringWithFormat:@"[JB-CHECK] %@ => %@", mName, res ?: @"(nil)"]];
+                if (result) result(res);
+            };
+            if (orig) {
+                ((void (*)(id, SEL, id, void (^)(id)))orig)(selfObj, handleSel, call, wrappedResult);
+            }
+        });
+        [self appendLog:@"[PROBE] JailbreakRootDetectionPlugin: hooked"];
+    }
+
+    // 5. Probe NSURLSession dataTaskWithRequest:completionHandler: (logs URL + HTTP status / NSError)
+    Class urlSesCls = objc_getClass("__NSURLSessionLocal") ?: [NSURLSession class];
+    SEL dataTaskSel = @selector(dataTaskWithRequest:completionHandler:);
+    if (urlSesCls && class_getInstanceMethod(urlSesCls, dataTaskSel)) {
+        __block IMP orig = NULL;
+        orig = install_table_swap(urlSesCls, dataTaskSel, NO,
+            ^NSURLSessionDataTask *(id selfObj, NSURLRequest *req, void (^handler)(NSData *, NSURLResponse *, NSError *)) {
+            NSString *urlStr = req.URL.absoluteString ?: @"";
+            BOOL interesting = [urlStr containsString:@"riorise"] || [urlStr containsString:@"firebase"] || [urlStr containsString:@"google"];
+            void (^wrapped)(NSData *, NSURLResponse *, NSError *) = ^(NSData *data, NSURLResponse *resp, NSError *err) {
+                if (interesting || err != nil) {
+                    NSInteger code = [resp isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)resp).statusCode : -1;
+                    if (err) {
+                        [[CanxeleOverlayHost sharedHost] appendLog:
+                            [NSString stringWithFormat:@"[HTTP-ERR] %@ | err=%ld %@", urlStr, (long)err.code, err.localizedDescription]];
+                    } else if (code >= 400 || [urlStr containsString:@"riorise"]) {
+                        [[CanxeleOverlayHost sharedHost] appendLog:
+                            [NSString stringWithFormat:@"[HTTP] %ld %@ (%luB)", (long)code, urlStr, (unsigned long)data.length]];
+                    }
+                }
+                if (handler) handler(data, resp, err);
+            };
+            if (orig) {
+                return ((NSURLSessionDataTask * (*)(id, SEL, NSURLRequest *, void (^)(NSData *, NSURLResponse *, NSError *)))orig)(
+                    selfObj, dataTaskSel, req, handler ? wrapped : nil);
+            }
+            return nil;
+        });
+        [self appendLog:@"[PROBE] NSURLSession: hooked"];
+    }
+}
+
+- (dispatch_source_t)hookFd:(int)targetFd savedFdOut:(int *)savedOut tag:(NSString *)tag {
+    int fds[2];
+    if (pipe(fds) != 0) return nil;
+    int saved = dup(targetFd);
+    *savedOut = saved;
+    dup2(fds[1], targetFd);
+    close(fds[1]);
+    int readFd = fds[0];
+
+    dispatch_queue_t q = dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0);
+    dispatch_source_t src = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)readFd, 0, q);
+    __weak typeof(self) weakSelf = self;
+    dispatch_source_set_event_handler(src, ^{
+        char buf[1024];
+        ssize_t n = read(readFd, buf, sizeof(buf) - 1);
+        if (n > 0) {
+            if (saved >= 0) (void)write(saved, buf, (size_t)n);
+            buf[n] = '\0';
+            NSString *chunk = [NSString stringWithUTF8String:buf];
+            for (NSString *ln in [chunk componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]) {
+                NSString *trimmed = [ln stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                if (trimmed.length > 0) {
+                    [weakSelf appendLog:[NSString stringWithFormat:@"[%@] %@", tag, trimmed]];
+                }
+            }
+        }
+    });
+    dispatch_source_set_cancel_handler(src, ^{
+        if (readFd >= 0) close(readFd);
+    });
+    dispatch_resume(src);
+    return src;
 }
 
 - (void)startDiagnosticProbe {
-    // 1. Resolve RioGame.framework slide & probe riorise_resources_manager_c_api
+    // Reset debug log file for clean per-launch capture
+    NSURL *dir = [self canxeloDirURL];
+    if (dir) {
+        [[NSFileManager defaultManager] removeItemAtURL:[dir URLByAppendingPathComponent:kDebugLogFileName] error:nil];
+    }
+
     uint32_t count = _dyld_image_count();
     BOOL foundRM = NO;
     for (uint32_t i = 0; i < count; i++) {
@@ -190,70 +451,27 @@ static NSString * const kDefaultMenuHTML =
             foundRM = YES;
         }
     }
-    if (!foundRM) {
-        void *h = dlopen("@rpath/riorise_resources_manager_c_api.framework/riorise_resources_manager_c_api", RTLD_NOW);
-        if (h) {
-            [self appendLog:@"RM dlopen: OK"];
-        } else {
-            const char *err = dlerror();
-            [self appendLog:[NSString stringWithFormat:@"RM dlopen FAIL: %s", err ? err : "unknown"]];
-        }
-    } else {
-        [self appendLog:@"RM preloaded: OK"];
-    }
+    [self appendLog:foundRM ? @"RM preloaded: OK" : @"RM preloaded: NO"];
     [self appendLog:[NSString stringWithFormat:@"BundleID: %@", NSBundle.mainBundle.bundleIdentifier ?: @"(nil)"]];
 
-    // 2. Capture stderr into ring buffer (non-blocking, mirrors to original stderr)
-    int fds[2];
-    if (pipe(fds) == 0) {
-        self.savedStderrFd = dup(STDERR_FILENO);
-        dup2(fds[1], STDERR_FILENO);
-        close(fds[1]);
-        self.stderrPipeRead = fds[0];
-        int readFd = fds[0];
-
-        dispatch_queue_t q = dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0);
-        dispatch_source_t src = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)readFd, 0, q);
-        __weak typeof(self) weakSelf = self;
-        dispatch_source_set_event_handler(src, ^{
-            char buf[1024];
-            ssize_t n = read(readFd, buf, sizeof(buf) - 1);
-            if (n > 0) {
-                if (weakSelf.savedStderrFd >= 0) {
-                    (void)write(weakSelf.savedStderrFd, buf, (size_t)n);
-                }
-                buf[n] = '\0';
-                NSString *chunk = [NSString stringWithUTF8String:buf];
-                for (NSString *ln in [chunk componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]) {
-                    NSString *trimmed = [ln stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-                    if (trimmed.length > 0) {
-                        [weakSelf appendLog:trimmed];
-                    }
-                }
-            }
-        });
-        dispatch_source_set_cancel_handler(src, ^{
-            if (readFd >= 0) close(readFd);
-        });
-        self.stderrSource = src;
-        dispatch_resume(src);
-    }
+    self.stderrSource = [self hookFd:STDERR_FILENO savedFdOut:&_savedStderrFd tag:@"ERR"];
+    self.stdoutSource = [self hookFd:STDOUT_FILENO savedFdOut:&_savedStdoutFd tag:@"OUT"];
 }
 
 - (NSURL *)menuFileURL {
-    NSArray<NSURL *> *docs = [[NSFileManager defaultManager] URLsForDirectory:NSDocumentDirectory
-                                                                    inDomains:NSUserDomainMask];
-    NSURL *docRoot = docs.firstObject;
-    if (!docRoot) return nil;
-    NSURL *dirURL = [docRoot URLByAppendingPathComponent:kDirName isDirectory:YES];
-    NSError *err = nil;
-    [[NSFileManager defaultManager] createDirectoryAtURL:dirURL
-                             withIntermediateDirectories:YES
-                                              attributes:nil
-                                                   error:&err];
+    NSURL *dirURL = [self canxeloDirURL];
+    if (!dirURL) return nil;
     NSURL *fileURL = [dirURL URLByAppendingPathComponent:kMenuFileName isDirectory:NO];
-    if (![[NSFileManager defaultManager] fileExistsAtPath:fileURL.path]) {
-        [kDefaultMenuHTML writeToURL:fileURL atomically:YES encoding:NSUTF8StringEncoding error:&err];
+    BOOL shouldWrite = ![[NSFileManager defaultManager] fileExistsAtPath:fileURL.path];
+    if (!shouldWrite) {
+        NSString *existing = [NSString stringWithContentsOfURL:fileURL encoding:NSUTF8StringEncoding error:nil];
+        // Upgrade older built-in HTML automatically unless user marked <!-- custom -->
+        if (existing && ![existing containsString:kMenuVersionMarker] && ![existing containsString:@"<!-- custom -->"]) {
+            shouldWrite = YES;
+        }
+    }
+    if (shouldWrite) {
+        [kDefaultMenuHTML writeToURL:fileURL atomically:YES encoding:NSUTF8StringEncoding error:nil];
     }
     return fileURL;
 }
@@ -289,7 +507,6 @@ static NSString * const kDefaultMenuHTML =
     CGFloat startX = kSafeMargin;
     CGFloat startY = MAX(44.0, hostWindow.safeAreaInsets.top + kSafeMargin);
 
-    // 1. Live native FOV circle layer (non-interactive overlay)
     CAShapeLayer *fov = [CAShapeLayer layer];
     fov.fillColor = [UIColor clearColor].CGColor;
     fov.strokeColor = [UIColor colorWithRed:0.22 green:0.74 blue:0.97 alpha:0.75].CGColor;
@@ -299,7 +516,6 @@ static NSString * const kDefaultMenuHTML =
     [hostWindow.layer addSublayer:fov];
     self.fovRingLayer = fov;
 
-    // 2. Floating draggable pill ("canxelo")
     UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
     btn.frame = CGRectMake(startX, startY, kToggleWidth, kToggleHeight);
     [btn setTitle:kBrandName forState:UIControlStateNormal];
@@ -316,7 +532,6 @@ static NSString * const kDefaultMenuHTML =
     [hostWindow addSubview:btn];
     self.toggleButton = btn;
 
-    // 3. Responsive glassmorphic panel
     CGFloat pw = MIN(kPanelWidth, bounds.size.width - kSafeMargin * 2.0);
     CGFloat ph = MIN(kPanelHeight, bounds.size.height - kSafeMargin * 2.0);
     CGFloat px = (bounds.size.width - pw) / 2.0;
@@ -331,7 +546,6 @@ static NSString * const kDefaultMenuHTML =
     panel.hidden = YES;
     panel.layer.zPosition = 9998.0;
 
-    // Drag bar + close button
     UIView *dragBar = [[UIView alloc] initWithFrame:CGRectMake(0, 0, pw, 26.0)];
     dragBar.backgroundColor = [UIColor colorWithRed:0.07 green:0.09 blue:0.12 alpha:0.95];
     UILabel *barTitle = [[UILabel alloc] initWithFrame:CGRectMake(12, 0, 120, 26.0)];
@@ -366,7 +580,6 @@ static NSString * const kDefaultMenuHTML =
 
     [self reloadMenu];
 
-    // 4. DisplayLink for live overlay updates (bounded per frame, zero blocking)
     CADisplayLink *dl = [CADisplayLink displayLinkWithTarget:self selector:@selector(onFrameTick)];
     [dl addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
     self.displayLink = dl;
@@ -386,10 +599,15 @@ static NSString * const kDefaultMenuHTML =
         self.fovRingLayer.hidden = YES;
     }
 
-    // Guarded RioGame runtime read/write hook point (activates only when RVAs are populated)
     if (self.rioGameSlide != 0 && kRvaCameraFov != 0 && self.state.povEnabled) {
         float *fovPtr = (float *)(self.rioGameSlide + kRvaCameraFov);
         (void)fovPtr;
+    }
+}
+
+- (NSString *)joinedLogs {
+    @synchronized (self.logLines) {
+        return [self.logLines componentsJoinedByString:@"\n"] ?: @"";
     }
 }
 
@@ -420,16 +638,15 @@ static NSString * const kDefaultMenuHTML =
             [self reloadMenu];
         } else if ([name isEqualToString:@"refreshLog"]) {
             [self pushLogsToWebView];
+        } else if ([name isEqualToString:@"copyLog"]) {
+            [UIPasteboard generalPasteboard].string = [self joinedLogs];
+            [self.webView evaluateJavaScript:@"window.onCanxeloCopied && window.onCanxeloCopied();" completionHandler:nil];
         }
     }
 }
 
 - (void)pushLogsToWebView {
-    NSString *joined = nil;
-    @synchronized (self.logLines) {
-        joined = [self.logLines componentsJoinedByString:@"\n"];
-    }
-    if (!joined) joined = @"";
+    NSString *joined = [self joinedLogs];
     NSData *jsonData = [NSJSONSerialization dataWithJSONObject:@[joined] options:0 error:nil];
     if (!jsonData) return;
     NSString *jsonArr = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
@@ -481,18 +698,28 @@ static NSString * const kDefaultMenuHTML =
     [gr setTranslation:CGPointZero inView:parent];
 }
 
-// Reverse path: release displayLink, script handler, stderr pipe, observers, layers, views
+// Reverse path: restore swizzles, close pipes/fds, release displayLink, observers, layers, views
 - (void)teardown {
+    restore_all_table_swaps();
     [self.displayLink invalidate];
     self.displayLink = nil;
     if (self.stderrSource) {
         dispatch_source_cancel(self.stderrSource);
         self.stderrSource = nil;
     }
+    if (self.stdoutSource) {
+        dispatch_source_cancel(self.stdoutSource);
+        self.stdoutSource = nil;
+    }
     if (self.savedStderrFd >= 0) {
         dup2(self.savedStderrFd, STDERR_FILENO);
         close(self.savedStderrFd);
         self.savedStderrFd = -1;
+    }
+    if (self.savedStdoutFd >= 0) {
+        dup2(self.savedStdoutFd, STDOUT_FILENO);
+        close(self.savedStdoutFd);
+        self.savedStdoutFd = -1;
     }
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
     if (self.launchObserver) {
@@ -521,8 +748,10 @@ __attribute__((constructor))
 static void canxelo_entry(void) {
     @autoreleasepool {
         CanxeleOverlayHost *host = [CanxeleOverlayHost sharedHost];
-        NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+        // Install pure ObjC table-swap probes early (zero UIKit access) to catch launch-time errors
+        [host installRuntimeProbes];
 
+        NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
         host.launchObserver = [nc addObserverForName:UIApplicationDidFinishLaunchingNotification
                                               object:nil
                                                queue:[NSOperationQueue mainQueue]
