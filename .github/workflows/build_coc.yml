@@ -1,0 +1,54 @@
+# C:\Users\xin chao\.gemini\antigravity\scratch\canxele_riorise\.github\workflows\build_coc.yml
+name: Build canxelo_coc.dylib (iOS arm64)
+
+on:
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'coc/**'
+      - '.github/workflows/build_coc.yml'
+  workflow_dispatch:
+
+jobs:
+  build-coc-dylib:
+    runs-on: macos-15-intel
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Compile arm64 iOS dylib for Clash of Clans (minOS 15.5, zero jailbreak deps)
+        run: |
+          set -euo pipefail
+          SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
+          mkdir -p dist
+          xcrun --sdk iphoneos clang \
+            -arch arm64 \
+            -isysroot "$SDK_PATH" \
+            -miphoneos-version-min=15.5 \
+            -dynamiclib \
+            -fobjc-arc \
+            -O2 \
+            -install_name @rpath/canxelo_coc.dylib \
+            -framework Foundation \
+            -framework UIKit \
+            -framework CoreGraphics \
+            -framework QuartzCore \
+            -framework WebKit \
+            -o dist/canxelo_coc.dylib \
+            coc/canxelo_coc.m
+
+      - name: Verify architecture and dependencies
+        run: |
+          set -euo pipefail
+          lipo -info dist/canxelo_coc.dylib
+          otool -L dist/canxelo_coc.dylib
+          if otool -L dist/canxelo_coc.dylib | grep -E "^[[:space:]]+/Library/|Substrate|ElleKit"; then
+            echo "ERROR: Unexpected jailbreak dependency detected!"
+            exit 1
+          fi
+
+      - name: Upload canxelo_coc.dylib artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: canxelo_coc-ios-arm64
+          path: dist/canxelo_coc.dylib
