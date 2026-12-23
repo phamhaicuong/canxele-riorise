@@ -1,9 +1,8 @@
 // C:\Users\xin chao\.gemini\antigravity\scratch\canxele_riorise\src\canxele_loader.m
 // Objective-C / canxele_loader.m / iOS 15.6+ / arm64 / target: com.novabits.riorise (RioRise 4.18.4 / 2.12.3)
-// v17: Always-On 3D World-Locked Local-Player Exclusion (zero menu toggle, immune to over-the-shoulder ADS shift & off-screen feet)
-// + Auto TouchDefaultV2.cfg + Adjustable.cfg Fire-Button Parser + 160ms Tap-Fire Grace
-// + 3-Clock Movement Speed Scaler (CACurrentMediaTime + OS_TimeMS + steady_clock 0x9b9000, excluding RakNet)
-// + Auto GTA SA Crosshair (0.530*W, 0.400*H) with Red Hitmarker + Outlined Pro ESP + Wide FOV + NSURLError -3000 fix.
+// v18: GL-Frame-Synced Critically-Damped PD Aim Controller (fixes 120Hz ProMotion overshoot & EMA wobble)
+// + Sticky 3D Crowd Target Lock + Always-On 3D Self Exclusion + Auto TouchDefaultV2/Adjustable Fire-Widget Parser
+// + Game-Thread Safe Quest/Mining/GPS Teleport (0x1468d58 / 0xd59be8 -> CEntity::TeleportTo 0x4f4714) + 3 Saved Slots + 3-Clock Speed.
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
@@ -31,7 +30,7 @@
 static NSString * const kBrandName          = @"canxelo";
 static NSString * const kDirName            = @"canxelo";
 static NSString * const kMenuFileName       = @"menu.html";
-static NSString * const kMenuVersionMarker  = @"<!-- canxelo-v17 -->";
+static NSString * const kMenuVersionMarker  = @"<!-- canxelo-v18 -->";
 static const NSTimeInterval kAttachDelaySec = 2.0;
 static const CGFloat kToggleWidth           = 88.0;
 static const CGFloat kToggleHeight          = 34.0;
@@ -53,6 +52,15 @@ typedef struct {
 
 // RioRise main binary __DATA_CONST GOT slot for RioGame._touchEvent (4.18.4 / 2.12.3)
 static const uintptr_t kRioRise_touchEvent_GOT_RVA = 0x8e9fd8;
+
+// Verified RioGame.framework/RioGame (4.18.4 / 2.12.3) CGame / CEntity / GPS-Marker RVAs
+static const uintptr_t kRioGame_CGameGuard_RVA     = 0xc62188;
+static const uintptr_t kRioGame_CGameInstance_RVA  = 0xc61f18; // CPlayerPed* at +0x1a8
+static const uintptr_t kRioGame_PedIsInVehicle_RVA = 0x4ea6c0;
+static const uintptr_t kRioGame_PedGetVehicle_RVA  = 0x4f06e0;
+static const uintptr_t kRioGame_EntityTeleport_RVA = 0x4f4714;
+static const uintptr_t kRioGame_GpsDestPos_RVA     = 0x1468d58; // Active Quest/Checkpoint/Map-Marker CVector
+static const uintptr_t kRioGame_RadarGpsPos_RVA    = 0xd59be8;  // Secondary radar_gps CVector
 
 // Verified LC_DYLD_CHAINED_FIXUPS (ptr_fmt=2, imports_format=3) bind slots in RioGame.framework/RioGame (4.18.4 / 2.12.3)
 static const RioSlotSpec kRioDlsymSlots[] = {
@@ -101,11 +109,13 @@ typedef struct {
     BOOL espHead;
     BOOL espDist;
     float espMaxDist;      // 30 .. 150 m
-    // View & Speed
+    // View, Speed & Teleport
     BOOL wideFovEnabled;
     float wideFovScale;    // 1.00 .. 1.60
     BOOL speedEnabled;
     float speedScale;      // 0.50 .. 2.50
+    BOOL tpSmooth;         // Stepped anti-kick glide vs instant jump
+    float tpStepDist;      // 6 .. 30 m per step
 } CanxeloState;
 
 typedef struct {
@@ -127,10 +137,10 @@ typedef struct {
 #define MAX_GOT_SWAPS     256
 
 // ============================================================================
-// Clean minimal "canxelo" menu HTML (v17)
+// Clean minimal "canxelo" menu HTML (v18)
 // ============================================================================
 static NSString * const kDefaultMenuHTML =
-@"<!-- canxelo-v17 -->"
+@"<!-- canxelo-v18 -->"
 @"<!doctype html><html lang='vi'><head><meta charset='utf-8'>"
 @"<meta name='viewport' content='width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no'>"
 @"<style>"
@@ -192,6 +202,28 @@ static NSString * const kDefaultMenuHTML =
 @"    <div class='row'><span class='lbl'>Tầm quét ESP</span><input type='range' id='espMaxDist' min='30' max='150' step='10' value='120' oninput='sync()'><span class='val' id='v_espMaxDist'>120m</span></div>"
 @"  </div>"
 @"  <div class='pane' id='p2'>"
+@"    <div class='sec'>TELE NHIỆM VỤ / ĐÀO ĐÁ / GPS</div>"
+@"    <div class='row' style='flex-direction:column;align-items:stretch;gap:4px;'>"
+@"      <span class='lbl' id='tpInfo' style='font-size:11px;color:#93c5fd;'>Đang đọc tọa độ...</span>"
+@"      <div class='btnrow'>"
+@"        <button class='btn warn' onclick='cmd(\"tpQuest\")'>Tele Nhiệm vụ / GPS</button>"
+@"        <button class='btn' style='flex:0 0 74px;' onclick='cmd(\"tpStop\")'>Dừng</button>"
+@"        <button class='btn' style='flex:0 0 58px;' onclick='cmd(\"refreshTp\")'>Quét</button>"
+@"      </div>"
+@"    </div>"
+@"    <div class='row'><span class='lbl'>Lướt từng bước (Chống giật/kick)</span><label class='sw'><input type='checkbox' id='tpSmooth' checked onchange='sync()'><span class='sl'></span></label></div>"
+@"    <div class='row'><span class='lbl'>Khoảng cách mỗi bước</span><input type='range' id='tpStepDist' min='6' max='30' step='2' value='12' oninput='sync()'><span class='val' id='v_tpStepDist'>12m</span></div>"
+@"    <div class='row' style='flex-direction:column;align-items:stretch;gap:5px;'>"
+@"      <span class='lbl' style='font-size:11px;color:#cbd5e1;'>Vị trí tự lưu (Ví dụ: 1 = Bãi đá, 2 = Trả quặng)</span>"
+@"      <div class='btnrow'>"
+@"        <button class='btn' onclick='cmd(\"savePos1\")'>Lưu 1</button>"
+@"        <button class='btn warn' onclick='cmd(\"tpPos1\")'>Tele 1</button>"
+@"        <button class='btn' onclick='cmd(\"savePos2\")'>Lưu 2</button>"
+@"        <button class='btn warn' onclick='cmd(\"tpPos2\")'>Tele 2</button>"
+@"        <button class='btn' onclick='cmd(\"savePos3\")'>Lưu 3</button>"
+@"        <button class='btn warn' onclick='cmd(\"tpPos3\")'>Tele 3</button>"
+@"      </div>"
+@"    </div>"
 @"    <div class='sec'>TỐC ĐỘ DI CHUYỂN (SPEED)</div>"
 @"    <div class='row'><span class='lbl'>Bật chỉnh tốc độ di chuyển</span><label class='sw'><input type='checkbox' id='speedEnabled' onchange='sync()'><span class='sl'></span></label></div>"
 @"    <div class='row'><span class='lbl'>Tốc độ di chuyển</span><input type='range' id='speedScale' min='50' max='250' step='5' value='130' oninput='sync()'><span class='val' id='v_speedScale'>1.30x</span></div>"
@@ -210,7 +242,7 @@ static NSString * const kDefaultMenuHTML =
 @"  </div>"
 @"</div>"
 @"<script>"
-@"function setTab(i,el){document.querySelectorAll('.tab').forEach(b=>b.classList.remove('active'));el.classList.add('active');document.querySelectorAll('.pane').forEach((p,idx)=>p.classList.toggle('active',idx===i));if(i===3)cmd('refreshLog');}"
+@"function setTab(i,el){document.querySelectorAll('.tab').forEach(b=>b.classList.remove('active'));el.classList.add('active');document.querySelectorAll('.pane').forEach((p,idx)=>p.classList.toggle('active',idx===i));if(i===2)cmd('refreshTp');if(i===3)cmd('refreshLog');}"
 @"function onToggleFire(){if(g('aimFireEnabled').checked){g('aimLockEnabled').checked=false;}sync();}"
 @"function onToggleLock(){if(g('aimLockEnabled').checked){g('aimFireEnabled').checked=false;}sync();}"
 @"function sync(){"
@@ -220,12 +252,14 @@ static NSString * const kDefaultMenuHTML =
 @"  const emd=parseInt(g('espMaxDist').value,10);"
 @"  const spd=parseInt(g('speedScale').value,10)/100.0;"
 @"  const wf=parseInt(g('wideFovScale').value,10)/100.0;"
+@"  const tsd=parseInt(g('tpStepDist').value,10);"
 @"  g('v_fovRadius').textContent=fov+'px';"
 @"  g('v_aimSpeed').textContent=sp+'%';"
 @"  g('v_minDist').textContent=md.toFixed(1)+'m';"
 @"  g('v_espMaxDist').textContent=emd+'m';"
 @"  g('v_speedScale').textContent=spd.toFixed(2)+'x';"
 @"  g('v_wideFovScale').textContent=wf.toFixed(2)+'x';"
+@"  g('v_tpStepDist').textContent=tsd+'m';"
 @"  const s={"
 @"    aimFireEnabled:g('aimFireEnabled').checked,aimLockEnabled:g('aimLockEnabled').checked,"
 @"    showQuickBtn:g('showQuickBtn').checked,aimHeightZ:parseFloat(g('aimHeight').value),"
@@ -234,13 +268,15 @@ static NSString * const kDefaultMenuHTML =
 @"    espEnabled:g('espEnabled').checked,espBox:g('espBox').checked,espLine:g('espLine').checked,"
 @"    espHead:g('espHead').checked,espDist:g('espDist').checked,espMaxDist:emd,"
 @"    speedEnabled:g('speedEnabled').checked,speedScale:spd,"
-@"    wideFovEnabled:g('wideFovEnabled').checked,wideFovScale:wf"
+@"    wideFovEnabled:g('wideFovEnabled').checked,wideFovScale:wf,"
+@"    tpSmooth:g('tpSmooth').checked,tpStepDist:tsd"
 @"  };"
 @"  if(window.webkit&&webkit.messageHandlers.canxeloBridge){webkit.messageHandlers.canxeloBridge.postMessage({type:'state',data:s});}"
 @"}"
 @"function cmd(name){if(window.webkit&&webkit.messageHandlers.canxeloBridge){webkit.messageHandlers.canxeloBridge.postMessage({type:'cmd',name:name});}}"
 @"function g(id){return document.getElementById(id);}"
 @"window.setCanxeloLockState=function(fireOn,lockOn){if(g('aimFireEnabled'))g('aimFireEnabled').checked=!!fireOn;if(g('aimLockEnabled'))g('aimLockEnabled').checked=!!lockOn;};"
+@"window.setCanxeloTpInfo=function(txt){const e=g('tpInfo');if(e)e.textContent=txt;};"
 @"window.setCanxeloLog=function(txt){const b=g('logbox');b.textContent=txt||'(trống)';b.scrollTop=b.scrollHeight;};"
 @"window.onCanxeloCopied=function(){const c=g('copyBtn');c.textContent='Đã Copy!';setTimeout(()=>{c.textContent='Copy Log';},1200);};"
 @"sync();"
@@ -535,9 +571,9 @@ static int gAimFingerSlot     = 0;
 static float gAimFingerX      = 0.0f;
 static float gAimFingerY      = 0.0f;
 
-static BOOL gHaveSmoothPos    = NO;
-static float gSmoothSX        = 0.0f;
-static float gSmoothSY        = 0.0f;
+static BOOL gHavePrevErr      = NO;
+static float gPrevErrX        = 0.0f;
+static float gPrevErrY        = 0.0f;
 
 static float widget_dist_pt(RioWidgetBtn b, float ux, float uy) {
     float dx = ux - b.nx * gScreenW;
@@ -592,7 +628,7 @@ static void release_aim_slot_raw(void) {
 }
 
 static void aim_finger_release(void) {
-    gHaveSmoothPos = NO;
+    gHavePrevErr = NO;
     release_aim_slot_raw();
 }
 
@@ -639,31 +675,53 @@ static void aim_finger_step(float targetSX, float targetSY, float centerX, float
                             float aimSpeed, BOOL isHardLock, BOOL invertY) {
     if (!orig_touchEvent) return;
 
-    if (!gHaveSmoothPos || fabsf(targetSX - gSmoothSX) > 90.0f || fabsf(targetSY - gSmoothSY) > 90.0f) {
-        gSmoothSX = targetSX;
-        gSmoothSY = targetSY;
-        gHaveSmoothPos = YES;
-    } else {
-        float alpha = isHardLock ? 0.62f : 0.50f;
-        gSmoothSX = gSmoothSX * (1.0f - alpha) + targetSX * alpha;
-        gSmoothSY = gSmoothSY * (1.0f - alpha) + targetSY * alpha;
+    float errX = targetSX - centerX;
+    float errY = targetSY - centerY;
+    float deadzone = isHardLock ? 2.5f : 3.2f;
+
+    if (fabsf(errX) < deadzone && fabsf(errY) < deadzone) {
+        gPrevErrX = errX;
+        gPrevErrY = errY;
+        gHavePrevErr = YES;
+        return;
     }
 
-    float errX = gSmoothSX - centerX;
-    float errY = gSmoothSY - centerY;
+    float dErrX = 0.0f;
+    float dErrY = 0.0f;
+    float effErrX = errX;
+    float effErrY = errY;
 
-    float deadzone = isHardLock ? 2.2f : 3.0f;
-    if (fabsf(errX) < deadzone && fabsf(errY) < deadzone) return;
+    if (gHavePrevErr && fabsf(errX - gPrevErrX) < 120.0f && fabsf(errY - gPrevErrY) < 120.0f) {
+        dErrX = errX - gPrevErrX;
+        dErrY = errY - gPrevErrY;
+        // Suppress bounce immediately if error crossed zero
+        if (gPrevErrX * errX < 0.0f) { effErrX *= 0.45f; dErrX = 0.0f; }
+        if (gPrevErrY * errY < 0.0f) { effErrY *= 0.45f; dErrY = 0.0f; }
+    }
+    gPrevErrX = errX;
+    gPrevErrY = errY;
+    gHavePrevErr = YES;
 
     float sc = gScreenScale > 0.5f ? gScreenScale : 3.0f;
-    float kp = aimSpeed * (isHardLock ? 0.26f : 0.22f);
-    float maxStepPt = isHardLock ? (8.0f + aimSpeed * 16.0f) : (5.0f + aimSpeed * 12.0f);
+    // Critically-damped loop-safe PD controller (1 step per rendered GL frame, zero EMA lag)
+    float kp = isHardLock ? (0.065f + aimSpeed * 0.095f) : (0.050f + aimSpeed * 0.085f);
+    float kd = kp * 0.32f;
+    float maxStepPt = isHardLock ? (7.0f + aimSpeed * 11.0f) : (5.0f + aimSpeed * 9.0f);
 
-    float stepPtX = (fabsf(errX) < deadzone) ? 0.0f : MAX(-maxStepPt, MIN(maxStepPt, errX * kp));
-    float stepPtY = (fabsf(errY) < deadzone) ? 0.0f : MAX(-maxStepPt, MIN(maxStepPt, errY * kp)) * (invertY ? -1.0f : 1.0f);
+    float pdX = effErrX * kp + dErrX * kd;
+    float pdY = effErrY * kp + dErrY * kd;
+    // Derivative brake must never reverse direction against the target
+    if ((effErrX > 0.0f && pdX < 0.0f) || (effErrX < 0.0f && pdX > 0.0f)) pdX = 0.0f;
+    if ((effErrY > 0.0f && pdY < 0.0f) || (effErrY < 0.0f && pdY > 0.0f)) pdY = 0.0f;
+
+    if (fabsf(errX) < 14.0f) pdX *= 0.72f;
+    if (fabsf(errY) < 14.0f) pdY *= 0.72f;
+
+    float stepPtX = (fabsf(errX) < deadzone) ? 0.0f : MAX(-maxStepPt, MIN(maxStepPt, pdX));
+    float stepPtY = (fabsf(errY) < deadzone) ? 0.0f : MAX(-maxStepPt, MIN(maxStepPt, pdY)) * (invertY ? -1.0f : 1.0f);
     float stepX = stepPtX * sc;
     float stepY = stepPtY * sc;
-    if (fabsf(stepX) < 0.6f && fabsf(stepY) < 0.6f) return;
+    if (fabsf(stepX) < 0.5f && fabsf(stepY) < 0.5f) return;
 
     int wantSlot = (gRealP0Down || gRealP1Down) ? 2 : 0;
     if (gAimFingerActive && gAimFingerSlot != wantSlot) {
@@ -675,8 +733,8 @@ static void aim_finger_step(float targetSX, float targetSY, float centerX, float
     int32_t p1x = gRealP1Down ? gRealP1X : 0;
     int32_t p1y = gRealP1Down ? gRealP1Y : 0;
 
-    float anchorX = gScreenW * 0.62f * sc;
-    float anchorY = gScreenH * 0.40f * sc;
+    float anchorX = gScreenW * 0.58f * sc;
+    float anchorY = gScreenH * 0.44f * sc;
 
     if (!gAimFingerActive) {
         gAimFingerSlot = wantSlot;
@@ -693,8 +751,8 @@ static void aim_finger_step(float targetSX, float targetSY, float centerX, float
     gAimFingerX += stepX;
     gAimFingerY += stepY;
 
-    if (gAimFingerX < gScreenW * 0.42f * sc || gAimFingerX > gScreenW * 0.86f * sc ||
-        gAimFingerY < gScreenH * 0.14f * sc || gAimFingerY > gScreenH * 0.76f * sc) {
+    if (gAimFingerX < gScreenW * 0.28f * sc || gAimFingerX > gScreenW * 0.90f * sc ||
+        gAimFingerY < gScreenH * 0.10f * sc || gAimFingerY > gScreenH * 0.85f * sc) {
         release_aim_slot_raw();
         gAimFingerSlot = wantSlot;
         gAimFingerX = anchorX;
@@ -742,6 +800,7 @@ static CanxeloTarget gPendingTargets[MAX_FRAME_TARGETS];
 static int gPendingCount = 0;
 static CanxeloTarget gPublishedTargets[MAX_FRAME_TARGETS];
 static int gPublishedCount = 0;
+static uint64_t gPublishedFrameSeq = 0;
 
 static volatile BOOL gCollectTargets = NO;
 static volatile BOOL gWideFovEnabled = NO;
@@ -894,10 +953,157 @@ static void collect_skinned_target(const ProgUniformInfo *info, const GLfloat pr
     }
 }
 
+// ============================================================================
+// Game-Thread Safe Quest / Mining / GPS Teleport Engine (RioGame 4.18.4 / 2.12.3)
+// ============================================================================
+static uintptr_t gRioGameBase = 0;
+static os_unfair_lock gTpLock = OS_UNFAIR_LOCK_INIT;
+static volatile BOOL gTpActive = NO;
+static float gTpDstX = 0.0f, gTpDstY = 0.0f, gTpDstZ = 0.0f;
+static BOOL gTpSmoothMode = YES;
+static float gTpStepMeters = 12.0f;
+static CFTimeInterval gTpLastStepTime = 0.0;
+static int gTpStepsDone = 0;
+
+static BOOL rio_ptr_valid(const void *p) {
+    uintptr_t v = (uintptr_t)p;
+    return (v > 0x100000000ULL && v < 0x800000000000ULL && (v & 0x7ULL) == 0);
+}
+
+static BOOL rio_vec_valid(float x, float y, float z) {
+    return isfinite(x) && isfinite(y) && isfinite(z) &&
+           fabsf(x) < 4000.0f && fabsf(y) < 4000.0f && fabsf(z) < 2000.0f;
+}
+
+static void *rio_get_player_ped_safe(void) {
+    if (!gRioGameBase) return NULL;
+    uint8_t guard = *(const uint8_t *)(gRioGameBase + kRioGame_CGameGuard_RVA);
+    if (guard == 0) return NULL;
+    void *playerPed = *(void *const *)(gRioGameBase + kRioGame_CGameInstance_RVA + 0x1a8);
+    return rio_ptr_valid(playerPed) ? playerPed : NULL;
+}
+
+static void *rio_get_active_entity(BOOL *outInVeh) {
+    if (outInVeh) *outInVeh = NO;
+    void *playerPed = rio_get_player_ped_safe();
+    if (!playerPed) return NULL;
+
+    typedef BOOL (*IsInVehFn)(void *);
+    typedef void *(*GetVehFn)(void *);
+    IsInVehFn isInVehFn = (IsInVehFn)(gRioGameBase + kRioGame_PedIsInVehicle_RVA);
+    if (isInVehFn(playerPed)) {
+        GetVehFn getVehFn = (GetVehFn)(gRioGameBase + kRioGame_PedGetVehicle_RVA);
+        void *veh = getVehFn(playerPed);
+        if (rio_ptr_valid(veh)) {
+            if (outInVeh) *outInVeh = YES;
+            return veh;
+        }
+    }
+    return playerPed;
+}
+
+static BOOL rio_read_entity_pos(void *sampEntity, float *outX, float *outY, float *outZ) {
+    if (!rio_ptr_valid(sampEntity)) return NO;
+    void *gtaEntity = *(void *const *)((uintptr_t)sampEntity + 0x10);
+    if (!rio_ptr_valid(gtaEntity)) return NO;
+    void *mat = *(void *const *)((uintptr_t)gtaEntity + 0x18);
+    float x = 0.0f, y = 0.0f, z = 0.0f;
+    if (rio_ptr_valid(mat)) {
+        x = *(const float *)((uintptr_t)mat + 0x30);
+        y = *(const float *)((uintptr_t)mat + 0x34);
+        z = *(const float *)((uintptr_t)mat + 0x38);
+    } else {
+        x = *(const float *)((uintptr_t)gtaEntity + 0x08);
+        y = *(const float *)((uintptr_t)gtaEntity + 0x0C);
+        z = *(const float *)((uintptr_t)gtaEntity + 0x10);
+    }
+    if (!rio_vec_valid(x, y, z)) return NO;
+    if (outX) *outX = x;
+    if (outY) *outY = y;
+    if (outZ) *outZ = z;
+    return YES;
+}
+
+static BOOL rio_read_quest_gps(float *outX, float *outY, float *outZ) {
+    if (!gRioGameBase) return NO;
+    const uintptr_t addrs[2] = {
+        gRioGameBase + kRioGame_GpsDestPos_RVA,
+        gRioGameBase + kRioGame_RadarGpsPos_RVA
+    };
+    for (int i = 0; i < 2; i++) {
+        const float *v = (const float *)addrs[i];
+        float x = v[0], y = v[1], z = v[2];
+        if (rio_vec_valid(x, y, z) && (fabsf(x) > 1.0f || fabsf(y) > 1.0f)) {
+            if (outX) *outX = x;
+            if (outY) *outY = y;
+            if (outZ) *outZ = z;
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static void process_pending_teleport_on_game_thread(void) {
+    if (!gTpActive || !gRioGameBase) return;
+
+    os_unfair_lock_lock(&gTpLock);
+    BOOL active = gTpActive;
+    float dstX = gTpDstX, dstY = gTpDstY, dstZ = gTpDstZ;
+    BOOL smooth = gTpSmoothMode;
+    float stepM = gTpStepMeters;
+    CFTimeInterval lastT = gTpLastStepTime;
+    int doneSteps = gTpStepsDone;
+    os_unfair_lock_unlock(&gTpLock);
+
+    if (!active) return;
+    CFTimeInterval now = CACurrentMediaTime();
+    if (smooth && lastT > 0.0 && (now - lastT) < 0.14) return;
+
+    BOOL inVeh = NO;
+    void *entity = rio_get_active_entity(&inVeh);
+    float curX = 0.0f, curY = 0.0f, curZ = 0.0f;
+    if (!entity || !rio_read_entity_pos(entity, &curX, &curY, &curZ)) {
+        os_unfair_lock_lock(&gTpLock);
+        gTpActive = NO;
+        os_unfair_lock_unlock(&gTpLock);
+        return;
+    }
+
+    float targetZ = (fabsf(dstZ) < 0.05f) ? (curZ + 1.0f) : (dstZ + (inVeh ? 1.2f : 0.7f));
+    float dx = dstX - curX;
+    float dy = dstY - curY;
+    float dz = targetZ - curZ;
+    float rem = sqrtf(dx * dx + dy * dy + dz * dz);
+
+    typedef void (*EntityTeleportFn)(void *, float, float, float);
+    EntityTeleportFn tpFn = (EntityTeleportFn)(gRioGameBase + kRioGame_EntityTeleport_RVA);
+
+    if (!smooth || rem <= stepM || doneSteps >= 120) {
+        tpFn(entity, dstX, dstY, targetZ);
+        os_unfair_lock_lock(&gTpLock);
+        gTpActive = NO;
+        os_unfair_lock_unlock(&gTpLock);
+        [[CanxeloHost sharedHost] appendLog:[NSString stringWithFormat:@"[TP] Done -> (%.1f, %.1f, %.1f)%s",
+                                             dstX, dstY, targetZ, inVeh ? " [veh]" : ""]];
+    } else {
+        float ratio = stepM / rem;
+        float nx = curX + dx * ratio;
+        float ny = curY + dy * ratio;
+        float nz = curZ + dz * ratio + 0.35f;
+        tpFn(entity, nx, ny, nz);
+        os_unfair_lock_lock(&gTpLock);
+        gTpLastStepTime = now;
+        gTpStepsDone = doneSteps + 1;
+        os_unfair_lock_unlock(&gTpLock);
+    }
+}
+
 static void on_gl_frame_present(void) {
+    process_pending_teleport_on_game_thread();
     if (!gCollectTargets) return;
     os_unfair_lock_lock(&gTargetLock);
     gPublishedCount = gPendingCount;
+    gPublishedFrameSeq++;
     if (gPendingCount > 0) {
         memcpy(gPublishedTargets, gPendingTargets, sizeof(CanxeloTarget) * (size_t)gPendingCount);
     }
@@ -998,6 +1204,7 @@ static void *hook_dlsym(void *handle, const char *symbol) {
 @property (nonatomic, assign) BOOL hasPinnedTarget;
 @property (nonatomic, assign) CanxeloTarget pinnedTarget;
 @property (nonatomic, assign) NSInteger missedPinFrames;
+@property (nonatomic, assign) uint64_t lastAimFrameSeq;
 @property (nonatomic, assign) BOOL selfWorldValid;
 @property (nonatomic, assign) float selfWX;
 @property (nonatomic, assign) float selfWY;
@@ -1040,6 +1247,8 @@ static void *hook_dlsym(void *handle, const char *symbol) {
         _state.wideFovScale   = 1.25f;
         _state.speedEnabled   = NO;
         _state.speedScale     = 1.30f;
+        _state.tpSmooth       = YES;
+        _state.tpStepDist     = 12.0f;
     }
     return self;
 }
@@ -1157,6 +1366,7 @@ static void *hook_dlsym(void *handle, const char *symbol) {
     const struct mach_header_64 *mh = NULL;
     if (![self findRioGameHeader:&mh slide:NULL] || !mh) return;
     uintptr_t base = (uintptr_t)mh;
+    gRioGameBase = base;
 
     int swapped = 0, timeSwapped = 0;
     void *dummyDlsym = NULL;
@@ -1231,7 +1441,7 @@ static void *hook_dlsym(void *handle, const char *symbol) {
         });
     }
 
-    [self appendLog:@"[canxelo] Ready (v17 Always-On 3D Self-Lock + Auto Fire-Widget + 3-Clock Speed)"];
+    [self appendLog:@"[canxelo] Ready (v18 GL-Synced PD Aim + Quest/Mining Tele + 3D Self-Lock)"];
 }
 
 - (NSURL *)menuFileURL {
@@ -1360,12 +1570,15 @@ static void add_hitmarker_x(CGMutablePathRef path, CGFloat cx, CGFloat cy, CGFlo
 
     CanxeloTarget localTargets[MAX_FRAME_TARGETS];
     int count = 0;
+    uint64_t frameSeq = 0;
     os_unfair_lock_lock(&gTargetLock);
     count = gPublishedCount;
+    frameSeq = gPublishedFrameSeq;
     if (count > 0) {
         memcpy(localTargets, gPublishedTargets, sizeof(CanxeloTarget) * (size_t)count);
     }
     os_unfair_lock_unlock(&gTargetLock);
+    BOOL isNewGlFrame = (frameSeq != self.lastAimFrameSeq);
 
     // 1. ALWAYS-ON Multi-Layer Local-Player Self Exclusion (3D world-locked across normal walk & over-the-shoulder ADS)
     BOOL isSelfTarget[MAX_FRAME_TARGETS];
@@ -1460,27 +1673,74 @@ static void add_hitmarker_x(CGMutablePathRef path, CGFloat cx, CGFloat cy, CGFlo
     CanxeloTarget activeTarget = {0};
 
     if (fireOn) {
-        self.hasPinnedTarget = NO;
-        self.missedPinFrames = 0;
+        if (!fireActiveNow) {
+            self.hasPinnedTarget = NO;
+            self.missedPinFrames = 0;
+        }
 
-        CGFloat bestFov = self.state.fovRadius;
-        for (int i = 0; i < count; i++) {
-            if (isSelfTarget[i]) continue;
-            CanxeloTarget t = localTargets[i];
-            if (t.dist < self.state.minTargetDist || t.dist > 150.0f) continue;
-            if (t.sx < 0.0f || t.sx > w || t.sy < 0.0f || t.sy > h) continue;
-            CGFloat d = hypot(t.sx - cx, t.sy - cy);
-            if (d <= bestFov) {
-                bestFov = d;
-                activeTarget = t;
-                activeIdx = i;
+        // Sticky 3D target lock while actively shooting (zero target hopping in crowds!)
+        if (fireActiveNow && self.hasPinnedTarget) {
+            float bestMatch3D = 2.2f;
+            CGFloat stickyFov = self.state.fovRadius * 1.65;
+            for (int i = 0; i < count; i++) {
+                if (isSelfTarget[i]) continue;
+                CanxeloTarget t = localTargets[i];
+                if (t.dist < self.state.minTargetDist || t.dist > 150.0f) continue;
+                if (t.sx < -40.0f || t.sx > w + 40.0f || t.sy < -40.0f || t.sy > h + 40.0f) continue;
+                float dx3 = t.wx - self.pinnedTarget.wx;
+                float dy3 = t.wy - self.pinnedTarget.wy;
+                float dz3 = t.wz - self.pinnedTarget.wz;
+                float d3 = sqrtf(dx3*dx3 + dy3*dy3 + dz3*dz3);
+                if (d3 < bestMatch3D && hypot(t.sx - cx, t.sy - cy) <= stickyFov) {
+                    bestMatch3D = d3;
+                    activeTarget = t;
+                    activeIdx = i;
+                    hasTarget = YES;
+                }
+            }
+            if (hasTarget) {
+                self.missedPinFrames = 0;
+                self.pinnedTarget = activeTarget;
+            } else if (self.missedPinFrames < 8) {
+                self.missedPinFrames++;
                 hasTarget = YES;
+                activeTarget = self.pinnedTarget;
+            } else {
+                self.hasPinnedTarget = NO;
+                self.missedPinFrames = 0;
+                gHavePrevErr = NO;
+            }
+        }
+
+        if (!hasTarget) {
+            CGFloat bestFov = self.state.fovRadius;
+            for (int i = 0; i < count; i++) {
+                if (isSelfTarget[i]) continue;
+                CanxeloTarget t = localTargets[i];
+                if (t.dist < self.state.minTargetDist || t.dist > 150.0f) continue;
+                if (t.sx < 0.0f || t.sx > w || t.sy < 0.0f || t.sy > h) continue;
+                CGFloat d = hypot(t.sx - cx, t.sy - cy);
+                if (d <= bestFov) {
+                    bestFov = d;
+                    activeTarget = t;
+                    activeIdx = i;
+                    hasTarget = YES;
+                }
+            }
+            if (hasTarget && fireActiveNow) {
+                self.pinnedTarget = activeTarget;
+                self.hasPinnedTarget = YES;
+                self.missedPinFrames = 0;
+                gHavePrevErr = NO;
             }
         }
 
         if (hasTarget && fireActiveNow) {
-            aim_finger_step(activeTarget.sx, activeTarget.sy, (float)cx, (float)cy,
-                            self.state.aimSpeed, NO, self.state.invertAimY);
+            if (activeIdx >= 0 && isNewGlFrame) {
+                self.lastAimFrameSeq = frameSeq;
+                aim_finger_step(activeTarget.sx, activeTarget.sy, (float)cx, (float)cy,
+                                self.state.aimSpeed, NO, self.state.invertAimY);
+            }
         } else {
             aim_finger_release();
         }
@@ -1511,6 +1771,7 @@ static void add_hitmarker_x(CGMutablePathRef path, CGFloat cx, CGFloat cy, CGFlo
             } else {
                 self.hasPinnedTarget = NO;
                 self.missedPinFrames = 0;
+                gHavePrevErr = NO;
             }
         }
 
@@ -1530,13 +1791,17 @@ static void add_hitmarker_x(CGMutablePathRef path, CGFloat cx, CGFloat cy, CGFlo
                 }
             }
             self.missedPinFrames = 0;
+            gHavePrevErr = NO;
         }
 
         self.hasPinnedTarget = hasTarget;
         if (hasTarget) {
             self.pinnedTarget = activeTarget;
-            aim_finger_step(activeTarget.sx, activeTarget.sy, (float)cx, (float)cy,
-                            self.state.aimSpeed, YES, self.state.invertAimY);
+            if (activeIdx >= 0 && isNewGlFrame) {
+                self.lastAimFrameSeq = frameSeq;
+                aim_finger_step(activeTarget.sx, activeTarget.sy, (float)cx, (float)cy,
+                                self.state.aimSpeed, YES, self.state.invertAimY);
+            }
         } else {
             aim_finger_release();
         }
@@ -2029,7 +2294,87 @@ static void add_hitmarker_x(CGMutablePathRef path, CGFloat cx, CGFloat cy, CGFlo
         [self appendLog:[NSString stringWithFormat:@"[T%d] dist=%.2fm scr=(%.1f,%.1f) headY=%.1f footY=%.1f world=(%.1f,%.1f,%.1f)",
                          i, t.dist, t.sx, t.sy, t.headY, t.footY, t.wx, t.wy, t.wz]];
     }
+    float px = 0.0f, py = 0.0f, pz = 0.0f, gx = 0.0f, gy = 0.0f, gz = 0.0f;
+    void *ped = rio_get_player_ped_safe();
+    BOOL hasP = ped ? rio_read_entity_pos(ped, &px, &py, &pz) : NO;
+    BOOL hasG = rio_read_quest_gps(&gx, &gy, &gz);
+    [self appendLog:[NSString stringWithFormat:@"[TP-DIAG] player=%d(%.1f,%.1f,%.1f) gps=%d(%.1f,%.1f,%.1f)",
+                     hasP, px, py, pz, hasG, gx, gy, gz]];
     [self pushLogsToWebView];
+}
+
+- (void)pushTpInfoToWebView:(NSString *)overrideStatus {
+    NSString *text = overrideStatus;
+    if (!text.length) {
+        float px = 0, py = 0, pz = 0, gx = 0, gy = 0, gz = 0;
+        void *ped = rio_get_player_ped_safe();
+        BOOL hasP = ped ? rio_read_entity_pos(ped, &px, &py, &pz) : NO;
+        BOOL hasG = rio_read_quest_gps(&gx, &gy, &gz);
+        if (hasP && hasG) {
+            float dist = hypotf(gx - px, gy - py);
+            text = [NSString stringWithFormat:@"Bạn: %.0f, %.0f, %.0f | NV/GPS: %.0f, %.0f (%.0fm)",
+                    px, py, pz, gx, gy, dist];
+        } else if (hasP) {
+            text = [NSString stringWithFormat:@"Bạn: %.0f, %.0f, %.0f | Chưa có điểm NV/GPS",
+                    px, py, pz];
+        } else {
+            text = @"Chưa vào nhân vật trong game";
+        }
+    }
+    NSData *jsonData = [NSJSONSerialization dataWithJSONObject:@[text] options:0 error:nil];
+    if (!jsonData) return;
+    NSString *jsonArr = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
+    NSString *js = [NSString stringWithFormat:@"window.setCanxeloTpInfo && window.setCanxeloTpInfo((%@)[0]);", jsonArr];
+    [self.webView evaluateJavaScript:js completionHandler:nil];
+}
+
+- (void)startTeleportToX:(float)x y:(float)y z:(float)z label:(NSString *)label {
+    if (!rio_vec_valid(x, y, z)) {
+        [self pushTpInfoToWebView:@"Tọa độ không hợp lệ"];
+        return;
+    }
+    os_unfair_lock_lock(&gTpLock);
+    gTpDstX = x;
+    gTpDstY = y;
+    gTpDstZ = z;
+    gTpSmoothMode = self.state.tpSmooth;
+    gTpStepMeters = self.state.tpStepDist;
+    gTpLastStepTime = 0.0;
+    gTpStepsDone = 0;
+    gTpActive = YES;
+    os_unfair_lock_unlock(&gTpLock);
+    [self appendLog:[NSString stringWithFormat:@"[TP] Start %@ -> (%.1f, %.1f, %.1f) smooth=%d step=%.0fm",
+                     label, x, y, z, self.state.tpSmooth, self.state.tpStepDist]];
+    [self pushTpInfoToWebView:[NSString stringWithFormat:@"Đang tele tới %@ (%.0f, %.0f)...", label, x, y]];
+}
+
+- (void)saveCurrentPosToSlot:(int)slot {
+    void *ped = rio_get_player_ped_safe();
+    float px = 0, py = 0, pz = 0;
+    if (!ped || !rio_read_entity_pos(ped, &px, &py, &pz)) {
+        [self pushTpInfoToWebView:@"Không đọc được vị trí hiện tại"];
+        return;
+    }
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    [ud setFloat:px forKey:[NSString stringWithFormat:@"canxelo_tp_%d_x", slot]];
+    [ud setFloat:py forKey:[NSString stringWithFormat:@"canxelo_tp_%d_y", slot]];
+    [ud setFloat:pz forKey:[NSString stringWithFormat:@"canxelo_tp_%d_z", slot]];
+    [ud setBool:YES forKey:[NSString stringWithFormat:@"canxelo_tp_%d_ok", slot]];
+    [ud synchronize];
+    [self appendLog:[NSString stringWithFormat:@"[TP] Saved slot %d @ (%.1f, %.1f, %.1f)", slot, px, py, pz]];
+    [self pushTpInfoToWebView:[NSString stringWithFormat:@"Đã lưu Slot %d (%.0f, %.0f, %.0f)", slot, px, py, pz]];
+}
+
+- (void)teleportToSavedSlot:(int)slot {
+    NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
+    if (![ud boolForKey:[NSString stringWithFormat:@"canxelo_tp_%d_ok", slot]]) {
+        [self pushTpInfoToWebView:[NSString stringWithFormat:@"Slot %d chưa lưu vị trí nào", slot]];
+        return;
+    }
+    float x = [ud floatForKey:[NSString stringWithFormat:@"canxelo_tp_%d_x", slot]];
+    float y = [ud floatForKey:[NSString stringWithFormat:@"canxelo_tp_%d_y", slot]];
+    float z = [ud floatForKey:[NSString stringWithFormat:@"canxelo_tp_%d_z", slot]];
+    [self startTeleportToX:x y:y z:z label:[NSString stringWithFormat:@"Slot %d", slot]];
 }
 
 - (void)toggleQuickLock {
@@ -2113,6 +2458,8 @@ static void add_hitmarker_x(CGMutablePathRef path, CGFloat cx, CGFloat cy, CGFlo
             st.speedScale     = d[@"speedScale"] ? MAX(0.50f, MIN(2.50f, [d[@"speedScale"] floatValue])) : 1.30f;
             st.wideFovEnabled = [d[@"wideFovEnabled"] boolValue];
             st.wideFovScale   = MAX(1.00f, MIN(1.60f, [d[@"wideFovScale"] floatValue]));
+            st.tpSmooth       = d[@"tpSmooth"] ? [d[@"tpSmooth"] boolValue] : YES;
+            st.tpStepDist     = d[@"tpStepDist"] ? MAX(6.0f, MIN(30.0f, [d[@"tpStepDist"] floatValue])) : 12.0f;
             self.state = st;
 
             if (!st.aimFireEnabled && !st.aimLockEnabled) {
@@ -2139,6 +2486,32 @@ static void add_hitmarker_x(CGMutablePathRef path, CGFloat cx, CGFloat cy, CGFlo
             self.didDumpFiles = NO;
             @synchronized (self.logLines) { [self.logLines removeAllObjects]; }
             [self pushLogsToWebView];
+        } else if ([name isEqualToString:@"tpQuest"]) {
+            float gx = 0, gy = 0, gz = 0;
+            if (rio_read_quest_gps(&gx, &gy, &gz)) {
+                [self startTeleportToX:gx y:gy z:gz label:@"Nhiệm vụ/GPS"];
+            } else {
+                [self pushTpInfoToWebView:@"Chưa có điểm nhiệm vụ hoặc ghim GPS trên bản đồ"];
+            }
+        } else if ([name isEqualToString:@"tpStop"]) {
+            os_unfair_lock_lock(&gTpLock);
+            gTpActive = NO;
+            os_unfair_lock_unlock(&gTpLock);
+            [self pushTpInfoToWebView:@"Đã dừng Tele"];
+        } else if ([name isEqualToString:@"refreshTp"]) {
+            [self pushTpInfoToWebView:nil];
+        } else if ([name isEqualToString:@"savePos1"]) {
+            [self saveCurrentPosToSlot:1];
+        } else if ([name isEqualToString:@"savePos2"]) {
+            [self saveCurrentPosToSlot:2];
+        } else if ([name isEqualToString:@"savePos3"]) {
+            [self saveCurrentPosToSlot:3];
+        } else if ([name isEqualToString:@"tpPos1"]) {
+            [self teleportToSavedSlot:1];
+        } else if ([name isEqualToString:@"tpPos2"]) {
+            [self teleportToSavedSlot:2];
+        } else if ([name isEqualToString:@"tpPos3"]) {
+            [self teleportToSavedSlot:3];
         } else if ([name isEqualToString:@"copyLog"]) {
             [self dumpFullDiagnostic];
             [UIPasteboard generalPasteboard].string = [self joinedLogs];
@@ -2205,6 +2578,9 @@ static void add_hitmarker_x(CGMutablePathRef path, CGFloat cx, CGFloat cy, CGFlo
     gCollectTargets = NO;
     gWideFovEnabled = NO;
     gSpeedEnabled = NO;
+    os_unfair_lock_lock(&gTpLock);
+    gTpActive = NO;
+    os_unfair_lock_unlock(&gTpLock);
     aim_finger_release();
     [self.displayLink invalidate];
     self.displayLink = nil;
