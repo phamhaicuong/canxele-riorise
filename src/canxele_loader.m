@@ -1,7 +1,7 @@
 // C:\Users\xin chao\.gemini\antigravity\scratch\canxele_riorise\src\canxele_loader.m
 // Objective-C / canxele_loader.m / iOS 15.6+ / arm64 / target: com.novabits.riorise (RioRise 4.18.4 / 2.12.3)
-// v7: NSURLError -3000 fix + EAGLContext presentRenderbuffer frame boundary + RioGame __got swaps
-// (glUseProgram/glDrawElements/glDrawArrays) with active-uniform auto-discovery + cumulative UITouch steering.
+// v8: NSURLError -3000 fix + launch-time RioGame chained-fixup GOT & addend-slot swaps
+// (dlsym, glUseProgram, glDrawElements, glDrawArrays) + EAGLContext frame boundary + active-uniform auto-discovery + cumulative UITouch steering.
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
@@ -22,24 +22,43 @@
 #import <unistd.h>
 
 // ============================================================================
-// Configuration & Version-Pinned RioGame __got RVAs (RioRise 4.18.4 / 2.12.3)
+// Configuration & Version-Pinned RioGame Bind Slots (RioRise 4.18.4 / 2.12.3)
 // ============================================================================
 static NSString * const kBrandName          = @"canxelo";
 static NSString * const kDirName            = @"canxelo";
 static NSString * const kMenuFileName       = @"menu.html";
-static NSString * const kMenuVersionMarker  = @"<!-- canxelo-v7 -->";
+static NSString * const kMenuVersionMarker  = @"<!-- canxelo-v8 -->";
 static const NSTimeInterval kAttachDelaySec = 2.0;
 static const CGFloat kToggleWidth           = 88.0;
 static const CGFloat kToggleHeight          = 34.0;
 static const CGFloat kPanelWidth            = 380.0;
 static const CGFloat kPanelHeight           = 300.0;
 static const CGFloat kSafeMargin            = 12.0;
-static const NSUInteger kMaxLogLines        = 180;
+static const NSUInteger kMaxLogLines        = 200;
 
-// Verified __DATA_CONST,__got bind slot RVAs (addend=0) in RioGame.framework/RioGame (4.18.4 / 2.12.3)
-static const uintptr_t kRioGame_glDrawArrays_GOT_RVA   = 0xa6e5b8;
-static const uintptr_t kRioGame_glDrawElements_GOT_RVA = 0xa6e5c0;
-static const uintptr_t kRioGame_glUseProgram_GOT_RVA   = 0xa6e6c8;
+typedef struct {
+    uintptr_t rva;
+    uint64_t addend;
+} RioSlotSpec;
+
+// Verified LC_DYLD_CHAINED_FIXUPS (ptr_fmt=2, imports_format=3) bind slots in RioGame.framework/RioGame (4.18.4 / 2.12.3)
+static const RioSlotSpec kRioDlsymSlots[] = {
+    { 0x96afc8, 0x971aef00ULL },
+    { 0x9b10d0, 0x2298c200ULL },
+    { 0xa28fe0, 0x90318700ULL },
+};
+static const RioSlotSpec kRioUseProgramSlots[] = {
+    { 0xa6e6c8, 0x0ULL },
+    { 0x9b33a8, 0x081e3300ULL },
+    { 0x9b33f8, 0x222e3000ULL },
+};
+static const RioSlotSpec kRioDrawArraysSlots[] = {
+    { 0xa6e5b8, 0x0ULL },
+    { 0x9b33b8, 0x0f023300ULL },
+};
+static const RioSlotSpec kRioDrawElementsSlots[] = {
+    { 0xa6e5c0, 0x0ULL },
+};
 
 typedef struct {
     BOOL lockEnabled;
@@ -63,12 +82,13 @@ typedef struct {
 
 #define MAX_FRAME_TARGETS 64
 #define MAX_PROG_CACHE    64
+#define MAX_GOT_SWAPS     32
 
 // ============================================================================
-// Clean minimal "canxelo" menu HTML (v7)
+// Clean minimal "canxelo" menu HTML (v8)
 // ============================================================================
 static NSString * const kDefaultMenuHTML =
-@"<!-- canxelo-v7 -->"
+@"<!-- canxelo-v8 -->"
 @"<!doctype html><html lang='vi'><head><meta charset='utf-8'>"
 @"<meta name='viewport' content='width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no'>"
 @"<style>"
@@ -156,16 +176,13 @@ static NSString * const kDefaultMenuHTML =
 @implementation CanxeloTouchAnchor
 @end
 
-// ============================================================================
-// Forward Declaration of Host Logger
-// ============================================================================
 @interface CanxeloHost : NSObject <WKScriptMessageHandler>
 + (instancetype)sharedHost;
 - (void)appendLog:(NSString *)line;
 @end
 
 // ============================================================================
-// ObjC Table-Swap & GOT Bind-Slot Swap Registries + Clean Reverse Path
+// ObjC Table-Swap & Chained-Fixup Slot Swap Registries + Clean Reverse Path
 // ============================================================================
 typedef struct {
     Class cls;
@@ -176,13 +193,13 @@ typedef struct {
 
 typedef struct {
     void **slot;
-    void *origPtr;
+    void *origSlotVal;
 } GotSwapRecord;
 
 static SwizzleRecord gSwizzles[16];
 static int gSwizzleCount = 0;
 
-static GotSwapRecord gGotSwaps[16];
+static GotSwapRecord gGotSwaps[MAX_GOT_SWAPS];
 static int gGotSwapCount = 0;
 
 static IMP install_table_swap(Class cls, SEL sel, BOOL isClassMethod, id blockImpl) {
@@ -210,8 +227,8 @@ static void restore_all_table_swaps(void) {
     gSwizzleCount = 0;
 }
 
-static BOOL write_got_slot(void **slot, void *newPtr, void **outOrig, kern_return_t *outKr) {
-    if (!slot || !newPtr) return NO;
+static BOOL write_got_slot(void **slot, void *newVal, void **outOrigVal, kern_return_t *outKr) {
+    if (!slot || !newVal) return NO;
     vm_size_t pageSize = vm_page_size;
     vm_address_t pageAddr = ((vm_address_t)slot) & ~(pageSize - 1);
 
@@ -224,31 +241,38 @@ static BOOL write_got_slot(void **slot, void *newPtr, void **outOrig, kern_retur
     if (kr != KERN_SUCCESS) return NO;
 
     void *prev = *slot;
-    *slot = newPtr;
-    if (outOrig) *outOrig = prev;
+    *slot = newVal;
+    if (outOrigVal) *outOrigVal = prev;
 
     vm_protect(mach_task_self(), pageAddr, pageSize, FALSE, VM_PROT_READ);
     return YES;
 }
 
-static BOOL install_got_swap(uintptr_t imageBase, uintptr_t rva, const char *symName, void *hookFn, void **outOrig) {
-    void **slot = (void **)(imageBase + rva);
-    void *expected = dlsym(RTLD_DEFAULT, symName);
-    void *curVal = *slot;
-    if (!expected || curVal != expected) {
-        [[CanxeloHost sharedHost] appendLog:[NSString stringWithFormat:@"[GL] %s @ +0x%lx mismatch: cur=%p exp=%p",
-                                             symName, (unsigned long)rva, curVal, expected]];
+static BOOL install_slot_swap(uintptr_t imageBase, RioSlotSpec spec, const char *symName, void *hookFn, void **outRealFn) {
+    void **slot = (void **)(imageBase + spec.rva);
+    void *expectedReal = dlsym(RTLD_DEFAULT, symName);
+    if (!expectedReal) return NO;
+
+    uintptr_t curVal = (uintptr_t)(*slot);
+    uintptr_t expectedSlotVal = (uintptr_t)expectedReal + (uintptr_t)spec.addend;
+    if (curVal != expectedSlotVal) {
+        [[CanxeloHost sharedHost] appendLog:[NSString stringWithFormat:@"[GL] %s +0x%lx skip cur=0x%lx exp=0x%lx",
+                                             symName, (unsigned long)spec.rva, (unsigned long)curVal, (unsigned long)expectedSlotVal]];
         return NO;
     }
-    void *orig = NULL;
+
+    void *newSlotVal = (void *)((uintptr_t)hookFn + (uintptr_t)spec.addend);
+    void *origSlotVal = NULL;
     kern_return_t kr = KERN_SUCCESS;
-    if (!write_got_slot(slot, hookFn, &orig, &kr)) {
-        [[CanxeloHost sharedHost] appendLog:[NSString stringWithFormat:@"[GL] %s vm_protect failed kr=%d", symName, kr]];
+    if (!write_got_slot(slot, newSlotVal, &origSlotVal, &kr)) {
+        [[CanxeloHost sharedHost] appendLog:[NSString stringWithFormat:@"[GL] %s +0x%lx vm_protect kr=%d",
+                                             symName, (unsigned long)spec.rva, kr]];
         return NO;
     }
-    if (outOrig && !*outOrig) *outOrig = orig;
-    if (gGotSwapCount < 16) {
-        gGotSwaps[gGotSwapCount++] = (GotSwapRecord){ slot, orig };
+
+    if (outRealFn && !*outRealFn) *outRealFn = expectedReal;
+    if (gGotSwapCount < MAX_GOT_SWAPS) {
+        gGotSwaps[gGotSwapCount++] = (GotSwapRecord){ slot, origSlotVal };
     }
     return YES;
 }
@@ -256,15 +280,15 @@ static BOOL install_got_swap(uintptr_t imageBase, uintptr_t rva, const char *sym
 static void restore_all_got_swaps(void) {
     for (int i = gGotSwapCount - 1; i >= 0; i--) {
         GotSwapRecord r = gGotSwaps[i];
-        if (r.slot && r.origPtr) {
-            write_got_slot(r.slot, r.origPtr, NULL, NULL);
+        if (r.slot && r.origSlotVal) {
+            write_got_slot(r.slot, r.origSlotVal, NULL, NULL);
         }
     }
     gGotSwapCount = 0;
 }
 
 // ============================================================================
-// OpenGL ES Render-Thread Target Collector & Uniform Auto-Discovery
+// OpenGL ES Render-Thread Target Collector, dlsym Interceptor & Uniform Discovery
 // ============================================================================
 typedef struct {
     GLuint program;
@@ -274,7 +298,6 @@ typedef struct {
     GLint locBones0;
     GLint locBones1;
     GLint locBones2;
-    BOOL hasAnyMatrix;
 } ProgUniformInfo;
 
 static ProgUniformInfo gProgCache[MAX_PROG_CACHE];
@@ -284,6 +307,7 @@ static GLuint gCurrentProgram = 0;
 static void (*orig_glUseProgram)(GLuint program) = NULL;
 static void (*orig_glDrawElements)(GLenum mode, GLsizei count, GLenum type, const void *indices) = NULL;
 static void (*orig_glDrawArrays)(GLenum mode, GLint first, GLsizei count) = NULL;
+static int gDlsymGlLogs = 0;
 
 static os_unfair_lock gTargetLock = OS_UNFAIR_LOCK_INIT;
 static CanxeloTarget gPendingTargets[MAX_FRAME_TARGETS];
@@ -314,7 +338,6 @@ static const ProgUniformInfo *inspect_and_cache_program(GLuint program) {
     if (gProgCacheCount >= MAX_PROG_CACHE) return NULL;
 
     ProgUniformInfo info;
-    memset(&info, 0, sizeof(info));
     info.program   = program;
     info.locProj   = -1;
     info.locView   = -1;
@@ -350,7 +373,6 @@ static const ProgUniformInfo *inspect_and_cache_program(GLuint program) {
             } else if (strcasestr(uname, "Obj") != NULL || strcasestr(uname, "Model") != NULL || strcasestr(uname, "World") != NULL) {
                 if (info.locObj < 0) info.locObj = loc;
             }
-            info.hasAnyMatrix = YES;
         } else if (type == GL_FLOAT_VEC4) {
             if (strcasestr(uname, "Bone") != NULL) {
                 if (info.locBones0 < 0) {
@@ -390,14 +412,13 @@ static void process_draw_call(GLsizei count) {
         return;
     }
 
-    GLfloat wx = 0.0f, wy = 0.0f, wz = 0.0f;
     GLfloat b0[4] = {0}, b1[4] = {0}, b2[4] = {0};
     glGetUniformfv(gCurrentProgram, info->locBones0, b0);
     if (info->locBones1 >= 0) glGetUniformfv(gCurrentProgram, info->locBones1, b1);
     if (info->locBones2 >= 0) glGetUniformfv(gCurrentProgram, info->locBones2, b2);
-    wx = b0[3];
-    wy = b1[3];
-    wz = b2[3];
+    float wx = b0[3];
+    float wy = b1[3];
+    float wz = b2[3];
 
     if (info->locObj >= 0) {
         GLfloat obj[16] = {0};
@@ -482,6 +503,32 @@ static void hook_glDrawArrays(GLenum mode, GLint first, GLsizei count) {
     process_draw_call(count);
 }
 
+static void *hook_dlsym(void *handle, const char *symbol) {
+    void *res = dlsym(handle, symbol);
+    if (symbol && res) {
+        if (strcmp(symbol, "glUseProgram") == 0) {
+            if (!orig_glUseProgram) orig_glUseProgram = (void (*)(GLuint))res;
+            [[CanxeloHost sharedHost] appendLog:@"[DLSYM] hooked glUseProgram"];
+            return (void *)hook_glUseProgram;
+        }
+        if (strcmp(symbol, "glDrawElements") == 0) {
+            if (!orig_glDrawElements) orig_glDrawElements = (void (*)(GLenum, GLsizei, GLenum, const void *))res;
+            [[CanxeloHost sharedHost] appendLog:@"[DLSYM] hooked glDrawElements"];
+            return (void *)hook_glDrawElements;
+        }
+        if (strcmp(symbol, "glDrawArrays") == 0) {
+            if (!orig_glDrawArrays) orig_glDrawArrays = (void (*)(GLenum, GLint, GLsizei))res;
+            [[CanxeloHost sharedHost] appendLog:@"[DLSYM] hooked glDrawArrays"];
+            return (void *)hook_glDrawArrays;
+        }
+        if (strncmp(symbol, "gl", 2) == 0 && gDlsymGlLogs < 24) {
+            gDlsymGlLogs++;
+            [[CanxeloHost sharedHost] appendLog:[NSString stringWithFormat:@"[DLSYM] %s", symbol]];
+        }
+    }
+    return res;
+}
+
 // ============================================================================
 // Overlay, Target Selection & Cumulative Camera Steering Host
 // ============================================================================
@@ -498,7 +545,6 @@ static void hook_glDrawArrays(GLenum mode, GLint first, GLsizei count) {
 @property (nonatomic, strong) NSMapTable<UITouch *, CanxeloTouchAnchor *> *lockedTouchAnchors;
 @property (nonatomic, assign) BOOL installed;
 @property (nonatomic, assign) BOOL hooksInstalled;
-@property (nonatomic, assign) BOOL glHooksAttempted;
 @property (nonatomic, assign) BOOL glHooksActive;
 @property (nonatomic, assign) CanxeloState state;
 @property (nonatomic, assign) BOOL hasLockedTarget;
@@ -574,33 +620,43 @@ static void hook_glDrawArrays(GLenum mode, GLint first, GLsizei count) {
     return 0;
 }
 
-- (void)installGLHooksIfReady {
-    if (self.glHooksActive || self.glHooksAttempted) return;
+- (void)installRioGameSlots {
+    if (self.glHooksActive) return;
     uintptr_t base = [self findRioGameBase];
     if (!base) {
-        [self appendLog:@"[GL] RioGame image not loaded yet"];
+        [self appendLog:@"[GL] RioGame image not loaded at launch"];
         return;
     }
-    self.glHooksAttempted = YES;
 
     int swapped = 0;
-    if (install_got_swap(base, kRioGame_glUseProgram_GOT_RVA, "glUseProgram",
-                         (void *)hook_glUseProgram, (void **)&orig_glUseProgram)) {
-        swapped++;
+    void *dummyDlsym = NULL;
+    for (size_t i = 0; i < sizeof(kRioDlsymSlots) / sizeof(kRioDlsymSlots[0]); i++) {
+        if (install_slot_swap(base, kRioDlsymSlots[i], "dlsym", (void *)hook_dlsym, &dummyDlsym)) {
+            swapped++;
+        }
     }
-    if (install_got_swap(base, kRioGame_glDrawElements_GOT_RVA, "glDrawElements",
-                         (void *)hook_glDrawElements, (void **)&orig_glDrawElements)) {
-        swapped++;
+    for (size_t i = 0; i < sizeof(kRioUseProgramSlots) / sizeof(kRioUseProgramSlots[0]); i++) {
+        if (install_slot_swap(base, kRioUseProgramSlots[i], "glUseProgram",
+                              (void *)hook_glUseProgram, (void **)&orig_glUseProgram)) {
+            swapped++;
+        }
     }
-    if (install_got_swap(base, kRioGame_glDrawArrays_GOT_RVA, "glDrawArrays",
-                         (void *)hook_glDrawArrays, (void **)&orig_glDrawArrays)) {
-        swapped++;
+    for (size_t i = 0; i < sizeof(kRioDrawArraysSlots) / sizeof(kRioDrawArraysSlots[0]); i++) {
+        if (install_slot_swap(base, kRioDrawArraysSlots[i], "glDrawArrays",
+                              (void *)hook_glDrawArrays, (void **)&orig_glDrawArrays)) {
+            swapped++;
+        }
+    }
+    for (size_t i = 0; i < sizeof(kRioDrawElementsSlots) / sizeof(kRioDrawElementsSlots[0]); i++) {
+        if (install_slot_swap(base, kRioDrawElementsSlots[i], "glDrawElements",
+                              (void *)hook_glDrawElements, (void **)&orig_glDrawElements)) {
+            swapped++;
+        }
     }
 
-    if (swapped > 0) {
-        self.glHooksActive = YES;
-        [self appendLog:[NSString stringWithFormat:@"[GL] Bound %d GOT slots @ 0x%lx", swapped, (unsigned long)base]];
-    }
+    self.glHooksActive = (swapped > 0);
+    [self appendLog:[NSString stringWithFormat:@"[GL] Bound %d RioGame slots (GOT+addend+dlsym) @ 0x%lx",
+                     swapped, (unsigned long)base]];
 }
 
 - (void)installHooks {
@@ -623,7 +679,10 @@ static void hook_glDrawArrays(GLenum mode, GLint first, GLsizei count) {
         });
     }
 
-    // 2. EAGLContext presentRenderbuffer: frame boundary (pure ObjC table swap)
+    // 2. Bind RioGame dlsym + GL slots immediately at launch (before RioGame runs init/dlsym)
+    [self installRioGameSlots];
+
+    // 3. EAGLContext presentRenderbuffer: frame boundary (pure ObjC table swap)
     Class eaglCls = [EAGLContext class];
     SEL presentSel = @selector(presentRenderbuffer:);
     if (eaglCls && class_getInstanceMethod(eaglCls, presentSel)) {
@@ -634,7 +693,7 @@ static void hook_glDrawArrays(GLenum mode, GLint first, GLsizei count) {
         });
     }
 
-    // 3. Touch steering & camera lock via UIWindow sendEvent: + UITouch locationInView: / previousLocationInView:
+    // 4. Touch steering & camera lock via UIWindow sendEvent: + UITouch locationInView: / previousLocationInView:
     Class touchCls = [UITouch class];
     SEL locSel = @selector(locationInView:);
     SEL prevLocSel = @selector(previousLocationInView:);
@@ -753,7 +812,7 @@ static void hook_glDrawArrays(GLenum mode, GLint first, GLsizei count) {
         });
     }
 
-    [self appendLog:@"[canxelo] Ready (v7 Target Lock + EAGL + Touch)"];
+    [self appendLog:@"[canxelo] Ready (v8 Launch Bind + EAGL + Touch)"];
 }
 
 - (NSURL *)menuFileURL {
@@ -796,8 +855,8 @@ static void hook_glDrawArrays(GLenum mode, GLint first, GLsizei count) {
     gScreenW = (float)w;
     gScreenH = (float)h;
 
-    if (!self.glHooksActive && !self.glHooksAttempted && self.state.lockEnabled && self.state.lockMode == 2) {
-        [self installGLHooksIfReady];
+    if (!self.glHooksActive && self.state.lockEnabled && self.state.lockMode == 2) {
+        [self installRioGameSlots];
     }
 
     BOOL wantTargetLock = (self.state.lockEnabled && self.state.lockMode == 2);
@@ -1012,10 +1071,6 @@ static void hook_glDrawArrays(GLenum mode, GLint first, GLsizei count) {
             st.zoneStartPct  = MAX(0.20f, MIN(0.85f, [d[@"zoneStartPct"] floatValue]));
             self.state = st;
 
-            if (st.lockEnabled && st.lockMode == 2 && !self.glHooksActive) {
-                self.glHooksAttempted = NO;
-                [self installGLHooksIfReady];
-            }
             if (!st.lockEnabled) {
                 @synchronized (self.lockedTouchAnchors) {
                     [self.lockedTouchAnchors removeAllObjects];
