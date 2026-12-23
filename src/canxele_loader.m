@@ -1,8 +1,7 @@
 // C:\Users\xin chao\.gemini\antigravity\scratch\canxele_riorise\src\canxele_loader.m
 // Objective-C / canxele_loader.m / iOS 15.6+ / arm64 / target: com.novabits.riorise (RioRise 4.18.4 / 2.12.3)
-// Resident UI + diagnostic probe stage: clean "canxelo" glassmorphic menu, live FOV ring,
-// ObjC table-swap probes on FLTFirebaseCrashlyticsPlugin, FIRCrashlytics, SentrySDK,
-// JailbreakRootDetectionPlugin, NSURLSession + stdout/stderr capture. Zero CydiaSubstrate, zero RWX.
+// Clean "canxelo" build: NSURLError -3000 download fix + working Camera View Lock (Full Lock / Vertical Pitch Lock)
+// via pure ObjC UITouch/UIApplication table swaps + hot-reloadable minimal menu. Zero CydiaSubstrate, zero RWX.
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
@@ -12,108 +11,77 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <mach-o/dyld.h>
-#import <dlfcn.h>
 #import <unistd.h>
 
 // ============================================================================
-// Configuration & version-pinned / unresolved RioGame positions
+// Configuration
 // ============================================================================
 static NSString * const kBrandName          = @"canxelo";
 static NSString * const kDirName            = @"canxelo";
 static NSString * const kMenuFileName       = @"menu.html";
 static NSString * const kDebugLogFileName   = @"canxelo_debug.log";
-static NSString * const kMenuVersionMarker  = @"<!-- canxelo-v3 -->";
+static NSString * const kMenuVersionMarker  = @"<!-- canxelo-v5 -->";
 static const NSTimeInterval kAttachDelaySec = 2.0;
 static const CGFloat kToggleWidth           = 88.0;
 static const CGFloat kToggleHeight          = 34.0;
-static const CGFloat kPanelWidth            = 430.0;
-static const CGFloat kPanelHeight           = 310.0;
+static const CGFloat kPanelWidth            = 370.0;
+static const CGFloat kPanelHeight           = 255.0;
 static const CGFloat kSafeMargin            = 12.0;
-static const NSUInteger kMaxLogLines        = 200;
-
-// RioGame.framework (RioRise 4.18.4 / build 41012, arm64 stripped)
-// FILL: kRvaViewMatrix -- dump 4x4 float view-projection matrix RVA in RioGame via IDA/Ghidra (RenderWare RwCamera)
-static const uintptr_t kRvaViewMatrix       = 0x0;
-// FILL: kRvaPlayerPool -- dump CPlayerPool / remote player list base RVA in RioGame via IDA/Ghidra
-static const uintptr_t kRvaPlayerPool       = 0x0;
-// FILL: kRvaLocalPed   -- dump local CPlayerPed* RVA in RioGame via IDA/Ghidra
-static const uintptr_t kRvaLocalPed         = 0x0;
-// FILL: kRvaCameraFov  -- dump camera FOV float RVA in RioGame via IDA/Ghidra
-static const uintptr_t kRvaCameraFov        = 0x0;
+static const NSUInteger kMaxLogLines        = 150;
 
 typedef struct {
-    BOOL espEnabled;
-    BOOL aimEnabled;
-    BOOL aimMaxLock;
-    float aimFovRadius;
-    int aimBone;        // 0 = Head, 1 = Neck, 2 = Chest
-    float aimHeight;
-    BOOL speedEnabled;
-    float speedScale;
-    BOOL povEnabled;
-    float povValue;
-} CanxeleState;
+    BOOL lockEnabled;
+    int lockMode;         // 0 = Full Camera Lock, 1 = Vertical Pitch Lock (horizontal look only)
+    float zoneStartPct;   // 0.30 .. 0.75 (default 0.50 = right half of screen)
+} CanxeloState;
 
 // ============================================================================
-// Built-in "canxelo" menu HTML (clean, zero third-party branding)
+// Clean minimal "canxelo" menu HTML (no unused toggles, no third-party info)
 // ============================================================================
 static NSString * const kDefaultMenuHTML =
-@"<!-- canxelo-v3 -->"
+@"<!-- canxelo-v5 -->"
 @"<!doctype html><html lang='vi'><head><meta charset='utf-8'>"
 @"<meta name='viewport' content='width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no'>"
 @"<style>"
 @"*{box-sizing:border-box;margin:0;padding:0;-webkit-user-select:none;font-family:-apple-system,system-ui,sans-serif;}"
-@"body{background:rgba(28,33,42,0.92);color:#e5e7eb;font-size:13px;overflow:hidden;height:100vh;display:flex;flex-direction:column;}"
-@".tabs{display:flex;align-items:center;gap:6px;padding:8px 10px;background:rgba(18,22,29,0.88);border-bottom:1px solid rgba(255,255,255,0.08);}"
+@"body{background:rgba(24,29,38,0.94);color:#e5e7eb;font-size:13px;overflow:hidden;height:100vh;display:flex;flex-direction:column;}"
+@".tabs{display:flex;align-items:center;gap:6px;padding:8px 10px;background:rgba(16,20,27,0.92);border-bottom:1px solid rgba(255,255,255,0.08);}"
 @".brand{font-weight:800;font-size:14px;letter-spacing:.6px;color:#38bdf8;margin-right:6px;white-space:nowrap;}"
-@".tab{flex:1;text-align:center;padding:6px 6px;border-radius:8px;font-size:11px;font-weight:700;color:#94a3b8;background:transparent;border:none;cursor:pointer;}"
+@".tab{flex:1;text-align:center;padding:6px;border-radius:8px;font-size:11.5px;font-weight:700;color:#94a3b8;background:transparent;border:none;}"
 @".tab.active{background:#0ea5e9;color:#ffffff;}"
 @".content{flex:1;overflow-y:auto;padding:10px 12px;-webkit-overflow-scrolling:touch;}"
-@".pane{display:none;flex-direction:column;gap:8px;}"
+@".pane{display:none;flex-direction:column;gap:9px;}"
 @".pane.active{display:flex;}"
-@".sec{font-size:11px;font-weight:800;color:#cbd5e1;letter-spacing:.4px;padding-left:8px;border-left:3px solid #0ea5e9;margin-top:4px;}"
-@".row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;border-radius:9px;background:rgba(51,60,74,0.68);border:1px solid rgba(255,255,255,0.06);}"
-@".lbl{font-size:12.5px;color:#f1f5f9;flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}"
-@".val{font-size:12px;font-weight:700;color:#38bdf8;min-width:44px;text-align:right;}"
-@".sw{position:relative;width:42px;height:22px;flex-shrink:0;}"
+@".sec{font-size:11px;font-weight:800;color:#cbd5e1;letter-spacing:.4px;padding-left:8px;border-left:3px solid #0ea5e9;}"
+@".row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 11px;border-radius:9px;background:rgba(48,57,71,0.72);border:1px solid rgba(255,255,255,0.06);}"
+@".lbl{font-size:12.5px;color:#f1f5f9;flex:1;}"
+@".val{font-size:12px;font-weight:700;color:#38bdf8;min-width:38px;text-align:right;}"
+@".sw{position:relative;width:44px;height:24px;flex-shrink:0;}"
 @".sw input{opacity:0;width:0;height:0;}"
-@".sl{position:absolute;inset:0;background:#475569;border-radius:22px;transition:.18s;}"
-@".sl:before{content:'';position:absolute;height:18px;width:18px;left:2px;top:2px;background:#fff;border-radius:50%;transition:.18s;}"
+@".sl{position:absolute;inset:0;background:#475569;border-radius:24px;transition:.18s;}"
+@".sl:before{content:'';position:absolute;height:20px;width:20px;left:2px;top:2px;background:#fff;border-radius:50%;transition:.18s;}"
 @".sw input:checked + .sl{background:#0ea5e9;}"
 @".sw input:checked + .sl:before{transform:translateX(20px);}"
-@"input[type=range]{-webkit-appearance:none;width:130px;height:4px;border-radius:4px;background:#475569;outline:none;}"
+@"input[type=range]{-webkit-appearance:none;width:115px;height:4px;border-radius:4px;background:#475569;outline:none;}"
 @"input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:16px;height:16px;border-radius:50%;background:#ffffff;border:2px solid #0ea5e9;}"
-@"select{background:rgba(30,36,46,0.95);color:#38bdf8;border:1px solid rgba(56,189,248,0.35);border-radius:7px;padding:5px 10px;font-size:12px;font-weight:600;outline:none;}"
+@"select{background:rgba(28,34,44,0.96);color:#38bdf8;border:1px solid rgba(56,189,248,0.35);border-radius:7px;padding:5px 8px;font-size:12px;font-weight:600;outline:none;}"
 @".btnrow{display:flex;gap:6px;}"
 @".btn{flex:1;padding:7px 6px;border-radius:8px;border:1px solid rgba(56,189,248,0.4);background:rgba(14,165,233,0.18);color:#e0f2fe;font-weight:700;font-size:11.5px;}"
-@".logbox{background:rgba(10,13,18,0.94);border:1px solid rgba(255,255,255,0.08);border-radius:8px;padding:8px;font-family:ui-monospace,Menlo,monospace;font-size:10px;line-height:1.35;color:#93c5fd;white-space:pre-wrap;word-break:break-all;height:165px;overflow-y:auto;user-select:text;-webkit-user-select:text;}"
+@".logbox{background:rgba(10,13,18,0.94);border:1px solid rgba(255,255,255,0.08);border-radius:8px;padding:8px;font-family:ui-monospace,Menlo,monospace;font-size:10px;line-height:1.35;color:#93c5fd;white-space:pre-wrap;word-break:break-all;height:125px;overflow-y:auto;user-select:text;-webkit-user-select:text;}"
 @"</style></head><body>"
 @"<div class='tabs'>"
 @"  <span class='brand'>canxelo</span>"
-@"  <button class='tab' onclick='setTab(0,this)'>DI CHUYỂN &amp; POV</button>"
-@"  <button class='tab active' onclick='setTab(1,this)'>ESP &amp; KHÓA TÂM</button>"
-@"  <button class='tab' onclick='setTab(2,this)'>HỆ THỐNG</button>"
+@"  <button class='tab active' onclick='setTab(0,this)'>KHÓA GÓC NHÌN</button>"
+@"  <button class='tab' onclick='setTab(1,this)'>HỆ THỐNG</button>"
 @"</div>"
 @"<div class='content'>"
-@"  <div class='pane' id='p0'>"
-@"    <div class='sec'>DI CHUYỂN &amp; GÓC NHÌN</div>"
-@"    <div class='row'><span class='lbl'>Tăng tốc độ di chuyển</span><label class='sw'><input type='checkbox' id='speedEnabled' onchange='sync()'><span class='sl'></span></label></div>"
-@"    <div class='row'><span class='lbl'>Hệ số tốc độ</span><input type='range' id='speedScale' min='1.0' max='3.0' step='0.1' value='1.0' oninput='sync()'><span class='val' id='v_speedScale'>1.0x</span></div>"
-@"    <div class='row'><span class='lbl'>Mở rộng góc nhìn (POV)</span><label class='sw'><input type='checkbox' id='povEnabled' onchange='sync()'><span class='sl'></span></label></div>"
-@"    <div class='row'><span class='lbl'>Độ rộng POV</span><input type='range' id='povValue' min='60' max='120' step='1' value='75' oninput='sync()'><span class='val' id='v_povValue'>75</span></div>"
+@"  <div class='pane active' id='p0'>"
+@"    <div class='sec'>AUTO LOCK</div>"
+@"    <div class='row'><span class='lbl'>Khóa góc nhìn</span><label class='sw'><input type='checkbox' id='lockEnabled' onchange='sync()'><span class='sl'></span></label></div>"
+@"    <div class='row'><span class='lbl'>Chế độ khóa</span><select id='lockMode' onchange='sync()'><option value='0'>Khóa toàn bộ</option><option value='1'>Khóa trục dọc (Giữ ngang)</option></select></div>"
+@"    <div class='row'><span class='lbl'>Vùng khóa (bên phải)</span><input type='range' id='zoneStart' min='30' max='75' step='5' value='50' oninput='sync()'><span class='val' id='v_zoneStart'>50%</span></div>"
 @"  </div>"
-@"  <div class='pane active' id='p1'>"
-@"    <div class='sec'>HIỂN THỊ KHUNG 3D/2D (ESP)</div>"
-@"    <div class='row'><span class='lbl'>Khung hiển thị 3D &amp; Máu (ESP)</span><label class='sw'><input type='checkbox' id='espEnabled' onchange='sync()'><span class='sl'></span></label></div>"
-@"    <div class='sec'>HỖ TRỢ KHÓA TÂM (AUTO-AIM)</div>"
-@"    <div class='row'><span class='lbl'>Tự động ngắm mục tiêu (Aim)</span><label class='sw'><input type='checkbox' id='aimEnabled' onchange='sync()'><span class='sl'></span></label></div>"
-@"    <div class='row'><span class='lbl'>Độ dính khóa tâm siêu cứng (Max)</span><label class='sw'><input type='checkbox' id='aimMaxLock' onchange='sync()'><span class='sl'></span></label></div>"
-@"    <div class='row'><span class='lbl'>Bán kính vòng ngắm</span><input type='range' id='aimFovRadius' min='20' max='240' step='2' value='90' oninput='sync()'><span class='val' id='v_aimFovRadius'>90</span></div>"
-@"    <div class='row'><span class='lbl'>Vị trí khóa tâm</span><select id='aimBone' onchange='sync()'><option value='0'>Đầu (Head)</option><option value='1'>Cổ (Neck)</option><option value='2'>Ngực (Chest)</option></select></div>"
-@"    <div class='row'><span class='lbl'>Độ cao tâm ngắm</span><input type='range' id='aimHeight' min='-1.0' max='1.0' step='0.05' value='0.0' oninput='sync()'><span class='val' id='v_aimHeight'>0.00</span></div>"
-@"  </div>"
-@"  <div class='pane' id='p2'>"
-@"    <div class='sec'>CANXELO</div>"
+@"  <div class='pane' id='p1'>"
 @"    <div class='btnrow'>"
 @"      <button class='btn' onclick='cmd(\"reload\")'>Reload</button>"
 @"      <button class='btn' onclick='cmd(\"refreshLog\")'>Cập nhật Log</button>"
@@ -123,8 +91,8 @@ static NSString * const kDefaultMenuHTML =
 @"  </div>"
 @"</div>"
 @"<script>"
-@"function setTab(i,el){document.querySelectorAll('.tab').forEach(b=>b.classList.remove('active'));el.classList.add('active');document.querySelectorAll('.pane').forEach((p,idx)=>p.classList.toggle('active',idx===i));if(i===2)cmd('refreshLog');}"
-@"function sync(){const s={espEnabled:g('espEnabled').checked,aimEnabled:g('aimEnabled').checked,aimMaxLock:g('aimMaxLock').checked,aimFovRadius:parseFloat(g('aimFovRadius').value),aimBone:parseInt(g('aimBone').value,10),aimHeight:parseFloat(g('aimHeight').value),speedEnabled:g('speedEnabled').checked,speedScale:parseFloat(g('speedScale').value),povEnabled:g('povEnabled').checked,povValue:parseFloat(g('povValue').value)};g('v_aimFovRadius').textContent=s.aimFovRadius.toFixed(0);g('v_aimHeight').textContent=s.aimHeight.toFixed(2);g('v_speedScale').textContent=s.speedScale.toFixed(1)+'x';g('v_povValue').textContent=s.povValue.toFixed(0);if(window.webkit&&webkit.messageHandlers.canxeloBridge){webkit.messageHandlers.canxeloBridge.postMessage({type:'state',data:s});}}"
+@"function setTab(i,el){document.querySelectorAll('.tab').forEach(b=>b.classList.remove('active'));el.classList.add('active');document.querySelectorAll('.pane').forEach((p,idx)=>p.classList.toggle('active',idx===i));if(i===1)cmd('refreshLog');}"
+@"function sync(){const s={lockEnabled:g('lockEnabled').checked,lockMode:parseInt(g('lockMode').value,10),zoneStartPct:parseInt(g('zoneStart').value,10)/100.0};g('v_zoneStart').textContent=g('zoneStart').value+'%';if(window.webkit&&webkit.messageHandlers.canxeloBridge){webkit.messageHandlers.canxeloBridge.postMessage({type:'state',data:s});}}"
 @"function cmd(name){if(window.webkit&&webkit.messageHandlers.canxeloBridge){webkit.messageHandlers.canxeloBridge.postMessage({type:'cmd',name:name});}}"
 @"function g(id){return document.getElementById(id);}"
 @"window.setCanxeloLog=function(txt){const b=g('logbox');b.textContent=txt||'(trống)';b.scrollTop=b.scrollHeight;};"
@@ -133,7 +101,7 @@ static NSString * const kDefaultMenuHTML =
 @"</script></body></html>";
 
 // ============================================================================
-// Saved IMP slots for clean table-swap reverse path
+// ObjC table-swap registry + clean reverse path
 // ============================================================================
 typedef struct {
     Class cls;
@@ -170,41 +138,29 @@ static void restore_all_table_swaps(void) {
     gSwizzleCount = 0;
 }
 
-static NSString *safe_truncate(NSString *s, NSUInteger maxLen) {
-    if (!s) return @"(nil)";
-    if (s.length <= maxLen) return s;
-    return [[s substringToIndex:maxLen] stringByAppendingString:@"..."];
-}
-
 // ============================================================================
-// Overlay + Probe Host
+// Overlay & Camera View Lock Host
 // ============================================================================
-@interface CanxeleOverlayHost : NSObject <WKScriptMessageHandler>
+@interface CanxeloHost : NSObject <WKScriptMessageHandler>
 @property (nonatomic, strong) UIButton *toggleButton;
 @property (nonatomic, strong) UIView *panelContainer;
 @property (nonatomic, strong) WKWebView *webView;
-@property (nonatomic, strong) CAShapeLayer *fovRingLayer;
-@property (nonatomic, strong) CADisplayLink *displayLink;
 @property (nonatomic, strong) id launchObserver;
 @property (nonatomic, strong) id terminateObserver;
 @property (nonatomic, strong) NSMutableArray<NSString *> *logLines;
-@property (nonatomic, strong) dispatch_source_t stderrSource;
-@property (nonatomic, strong) dispatch_source_t stdoutSource;
-@property (nonatomic, assign) int savedStderrFd;
-@property (nonatomic, assign) int savedStdoutFd;
+@property (nonatomic, strong) NSMapTable<UITouch *, NSValue *> *lockedTouchAnchors;
 @property (nonatomic, assign) BOOL installed;
-@property (nonatomic, assign) BOOL probesInstalled;
-@property (nonatomic, assign) uintptr_t rioGameSlide;
-@property (nonatomic, assign) CanxeleState state;
+@property (nonatomic, assign) BOOL hooksInstalled;
+@property (nonatomic, assign) CanxeloState state;
 @end
 
-@implementation CanxeleOverlayHost
+@implementation CanxeloHost
 
 + (instancetype)sharedHost {
-    static CanxeleOverlayHost *instance = nil;
+    static CanxeloHost *instance = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        instance = [[CanxeleOverlayHost alloc] init];
+        instance = [[CanxeloHost alloc] init];
     });
     return instance;
 }
@@ -213,11 +169,10 @@ static NSString *safe_truncate(NSString *s, NSUInteger maxLen) {
     self = [super init];
     if (self) {
         _logLines = [NSMutableArray array];
-        _savedStderrFd = -1;
-        _savedStdoutFd = -1;
-        _state.aimFovRadius = 90.0f;
-        _state.speedScale = 1.0f;
-        _state.povValue = 75.0f;
+        _lockedTouchAnchors = [NSMapTable weakToStrongObjectsMapTable];
+        _state.lockEnabled = NO;
+        _state.lockMode = 0;
+        _state.zoneStartPct = 0.50f;
     }
     return self;
 }
@@ -237,255 +192,135 @@ static NSString *safe_truncate(NSString *s, NSUInteger maxLen) {
 
 - (void)appendLog:(NSString *)line {
     if (!line.length) return;
-    // Filter out noisy TikTok telemetry spam so real errors stay visible
-    if ([line containsString:@"[TikTok]"] || [line containsString:@"[TikTokAppEventQueue]"]) {
-        return;
-    }
-    NSString *entry = safe_truncate(line, 500);
     @synchronized (self.logLines) {
-        [self.logLines addObject:entry];
+        [self.logLines addObject:line];
         while (self.logLines.count > kMaxLogLines) {
             [self.logLines removeObjectAtIndex:0];
         }
     }
-    // Mirror log to Documents/canxelo/canxelo_debug.log asynchronously
-    NSURL *dir = [self canxeloDirURL];
-    if (dir) {
-        NSURL *logURL = [dir URLByAppendingPathComponent:kDebugLogFileName];
-        NSData *data = [[entry stringByAppendingString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding];
-        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
-            if (![[NSFileManager defaultManager] fileExistsAtPath:logURL.path]) {
-                [data writeToURL:logURL atomically:YES];
-            } else {
-                NSFileHandle *fh = [NSFileHandle fileHandleForWritingToURL:logURL error:nil];
-                if (fh) {
-                    [fh seekToEndOfFile];
-                    [fh writeData:data];
-                    [fh closeFile];
-                }
-            }
-        });
-    }
 }
 
-- (void)installRuntimeProbes {
-    if (self.probesInstalled) return;
-    self.probesInstalled = YES;
+- (BOOL)isCanxeloView:(UIView *)view {
+    if (!view) return NO;
+    if (self.toggleButton && (view == self.toggleButton || [view isDescendantOfView:self.toggleButton])) return YES;
+    if (self.panelContainer && (view == self.panelContainer || [view isDescendantOfView:self.panelContainer])) return YES;
+    return NO;
+}
 
-    // 0. FIX NSURLErrorDomain Code=-3000 ("Cannot create file") under Lcsign/LiveContainer:
-    //    Background URLSession delegates temp file creation to out-of-process nsurlsessiond,
-    //    which fails sandbox/bundle validation under container signers. Swap to in-process defaultSessionConfiguration.
+- (void)installHooks {
+    if (self.hooksInstalled) return;
+    self.hooksInstalled = YES;
+
+    // 1. FIX NSURLErrorDomain Code=-3000 ("Cannot create file") under Lcsign/LiveContainer
     Class cfgCls = [NSURLSessionConfiguration class];
     SEL bgWithIdSel = @selector(backgroundSessionConfigurationWithIdentifier:);
     if (cfgCls && class_getClassMethod(cfgCls, bgWithIdSel)) {
         install_table_swap(cfgCls, bgWithIdSel, YES, ^NSURLSessionConfiguration *(id selfCls, NSString *ident) {
-            [[CanxeleOverlayHost sharedHost] appendLog:
-                [NSString stringWithFormat:@"[FIX] BGSession(%@) -> defaultSessionConfiguration", ident ?: @"(nil)"]];
+            [[CanxeloHost sharedHost] appendLog:[NSString stringWithFormat:@"[FIX] BGSession(%@) -> default", ident ?: @""]];
             return [NSURLSessionConfiguration defaultSessionConfiguration];
         });
     }
     SEL bgLegacySel = NSSelectorFromString(@"backgroundSessionConfiguration:");
     if (cfgCls && class_getClassMethod(cfgCls, bgLegacySel)) {
         install_table_swap(cfgCls, bgLegacySel, YES, ^NSURLSessionConfiguration *(id selfCls, NSString *ident) {
-            [[CanxeleOverlayHost sharedHost] appendLog:
-                [NSString stringWithFormat:@"[FIX] BGSessionLegacy(%@) -> defaultSessionConfiguration", ident ?: @"(nil)"]];
             return [NSURLSessionConfiguration defaultSessionConfiguration];
         });
     }
 
-    // 1. Probe FLTFirebaseCrashlyticsPlugin handleMethodCall:result:
-    //    Captures Flutter CrashlyticsTalkerObserver / Dio / ResourcesManager / fileListFetchError!
-    Class fltCrashCls = objc_getClass("FLTFirebaseCrashlyticsPlugin");
-    SEL handleSel = NSSelectorFromString(@"handleMethodCall:result:");
-    if (fltCrashCls && class_getInstanceMethod(fltCrashCls, handleSel)) {
-        __block IMP orig = NULL;
-        orig = install_table_swap(fltCrashCls, handleSel, NO, ^(id selfObj, id call, void (^result)(id)) {
-            @try {
-                SEL mSel = NSSelectorFromString(@"method");
-                SEL aSel = NSSelectorFromString(@"arguments");
-                NSString *mName = [call respondsToSelector:mSel] ? ((id (*)(id, SEL))objc_msgSend)(call, mSel) : @"?";
-                id args = [call respondsToSelector:aSel] ? ((id (*)(id, SEL))objc_msgSend)(call, aSel) : nil;
-                if ([mName containsString:@"recordError"]) {
-                    [[CanxeleOverlayHost sharedHost] appendLog:
-                        [NSString stringWithFormat:@"[FLUTTER-ERR] %@ -> %@", mName, safe_truncate([args description], 460)]];
-                }
-            } @catch (__unused NSException *e) {}
-            if (orig) {
-                ((void (*)(id, SEL, id, void (^)(id)))orig)(selfObj, handleSel, call, result);
-            }
-        });
-        [self appendLog:@"[PROBE] FLTFirebaseCrashlyticsPlugin: hooked"];
-    }
+    // 2. Working Camera View Lock via UITouch anchor tracking in UIWindow sendEvent: + UITouch locationInView:
+    Class touchCls = [UITouch class];
+    SEL locSel = @selector(locationInView:);
+    SEL prevLocSel = @selector(previousLocationInView:);
+    __block IMP origLocImp = NULL;
+    __block IMP origPrevLocImp = NULL;
 
-    // 2. Probe FIRCrashlytics log: / recordError: / recordExceptionModel:
-    Class firCrashCls = objc_getClass("FIRCrashlytics");
-    if (firCrashCls) {
-        SEL logSel = NSSelectorFromString(@"log:");
-        if (class_getInstanceMethod(firCrashCls, logSel)) {
-            __block IMP orig = NULL;
-            orig = install_table_swap(firCrashCls, logSel, NO, ^(id selfObj, NSString *msg) {
-                [[CanxeleOverlayHost sharedHost] appendLog:[NSString stringWithFormat:@"[CRASH-LOG] %@", safe_truncate(msg, 420)]];
-                if (orig) ((void (*)(id, SEL, NSString *))orig)(selfObj, logSel, msg);
-            });
-        }
-        SEL recErrSel = NSSelectorFromString(@"recordError:");
-        if (class_getInstanceMethod(firCrashCls, recErrSel)) {
-            __block IMP orig = NULL;
-            orig = install_table_swap(firCrashCls, recErrSel, NO, ^(id selfObj, NSError *err) {
-                [[CanxeleOverlayHost sharedHost] appendLog:[NSString stringWithFormat:@"[CRASH-ERR] %@", safe_truncate(err.description, 420)]];
-                if (orig) ((void (*)(id, SEL, NSError *))orig)(selfObj, recErrSel, err);
-            });
-        }
-        SEL recExSel = NSSelectorFromString(@"recordExceptionModel:");
-        if (class_getInstanceMethod(firCrashCls, recExSel)) {
-            __block IMP orig = NULL;
-            orig = install_table_swap(firCrashCls, recExSel, NO, ^(id selfObj, id model) {
-                [[CanxeleOverlayHost sharedHost] appendLog:[NSString stringWithFormat:@"[CRASH-EX] %@", safe_truncate([model description], 420)]];
-                if (orig) ((void (*)(id, SEL, id))orig)(selfObj, recExSel, model);
-            });
-        }
-    }
-
-    // 3. Probe SentrySDK +captureError: and +captureEvent:
-    Class sentryCls = objc_getClass("SentrySDK");
-    if (sentryCls) {
-        SEL capErrSel = NSSelectorFromString(@"captureError:");
-        if (class_getClassMethod(sentryCls, capErrSel)) {
-            __block IMP orig = NULL;
-            orig = install_table_swap(sentryCls, capErrSel, YES, ^(id selfCls, NSError *err) {
-                [[CanxeleOverlayHost sharedHost] appendLog:[NSString stringWithFormat:@"[SENTRY-ERR] %@", safe_truncate(err.description, 420)]];
-                return orig ? ((id (*)(id, SEL, NSError *))orig)(selfCls, capErrSel, err) : nil;
-            });
-        }
-        SEL capEvSel = NSSelectorFromString(@"captureEvent:");
-        if (class_getClassMethod(sentryCls, capEvSel)) {
-            __block IMP orig = NULL;
-            orig = install_table_swap(sentryCls, capEvSel, YES, ^(id selfCls, id ev) {
-                [[CanxeleOverlayHost sharedHost] appendLog:[NSString stringWithFormat:@"[SENTRY-EV] %@", safe_truncate([ev description], 420)]];
-                return orig ? ((id (*)(id, SEL, id))orig)(selfCls, capEvSel, ev) : nil;
-            });
-        }
-    }
-
-    // 4. Probe JailbreakRootDetectionPlugin handleMethodCall:result:
-    Class jbCls = objc_getClass("_TtC24jailbreak_root_detection28JailbreakRootDetectionPlugin");
-    if (jbCls && class_getInstanceMethod(jbCls, handleSel)) {
-        __block IMP orig = NULL;
-        orig = install_table_swap(jbCls, handleSel, NO, ^(id selfObj, id call, void (^result)(id)) {
-            SEL mSel = NSSelectorFromString(@"method");
-            NSString *mName = [call respondsToSelector:mSel] ? ((id (*)(id, SEL))objc_msgSend)(call, mSel) : @"?";
-            void (^wrappedResult)(id) = ^(id res) {
-                [[CanxeleOverlayHost sharedHost] appendLog:
-                    [NSString stringWithFormat:@"[JB-CHECK] %@ => %@", mName, res ?: @"(nil)"]];
-                if (result) result(res);
-            };
-            if (orig) {
-                ((void (*)(id, SEL, id, void (^)(id)))orig)(selfObj, handleSel, call, wrappedResult);
-            }
-        });
-        [self appendLog:@"[PROBE] JailbreakRootDetectionPlugin: hooked"];
-    }
-
-    // 5. Probe NSURLSession dataTaskWithRequest:completionHandler: (logs URL + HTTP status / NSError)
-    Class urlSesCls = objc_getClass("__NSURLSessionLocal") ?: [NSURLSession class];
-    SEL dataTaskSel = @selector(dataTaskWithRequest:completionHandler:);
-    if (urlSesCls && class_getInstanceMethod(urlSesCls, dataTaskSel)) {
-        __block IMP orig = NULL;
-        orig = install_table_swap(urlSesCls, dataTaskSel, NO,
-            ^NSURLSessionDataTask *(id selfObj, NSURLRequest *req, void (^handler)(NSData *, NSURLResponse *, NSError *)) {
-            NSString *urlStr = req.URL.absoluteString ?: @"";
-            BOOL interesting = [urlStr containsString:@"riorise"] || [urlStr containsString:@"firebase"] || [urlStr containsString:@"google"];
-            void (^wrapped)(NSData *, NSURLResponse *, NSError *) = ^(NSData *data, NSURLResponse *resp, NSError *err) {
-                if (interesting || err != nil) {
-                    NSInteger code = [resp isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)resp).statusCode : -1;
-                    if (err) {
-                        [[CanxeleOverlayHost sharedHost] appendLog:
-                            [NSString stringWithFormat:@"[HTTP-ERR] %@ | err=%ld %@", urlStr, (long)err.code, err.localizedDescription]];
-                    } else if (code >= 400 || [urlStr containsString:@"riorise"]) {
-                        [[CanxeleOverlayHost sharedHost] appendLog:
-                            [NSString stringWithFormat:@"[HTTP] %ld %@ (%luB)", (long)code, urlStr, (unsigned long)data.length]];
+    // Track touch start points in window coordinates when phase == Began
+    Class winCls = [UIWindow class];
+    SEL sendEvSel = @selector(sendEvent:);
+    if (winCls && class_getInstanceMethod(winCls, sendEvSel)) {
+        __block IMP origSendEv = NULL;
+        origSendEv = install_table_swap(winCls, sendEvSel, NO, ^(UIWindow *win, UIEvent *event) {
+            CanxeloHost *host = [CanxeloHost sharedHost];
+            if (host.state.lockEnabled && event.type == UIEventTypeTouches) {
+                for (UITouch *t in [event allTouches]) {
+                    if ([host isCanxeloView:t.view]) continue;
+                    if (t.phase == UITouchPhaseBegan) {
+                        CGPoint wpt = origLocImp
+                            ? ((CGPoint (*)(id, SEL, UIView *))origLocImp)(t, locSel, win)
+                            : CGPointZero;
+                        CGFloat thresholdX = win.bounds.size.width * host.state.zoneStartPct;
+                        if (wpt.x >= thresholdX) {
+                            @synchronized (host.lockedTouchAnchors) {
+                                [host.lockedTouchAnchors setObject:[NSValue valueWithCGPoint:wpt] forKey:t];
+                            }
+                        }
+                    } else if (t.phase == UITouchPhaseEnded || t.phase == UITouchPhaseCancelled) {
+                        // Keep anchor through Ended delivery, then clean up on next runloop turn
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            @synchronized (host.lockedTouchAnchors) {
+                                [host.lockedTouchAnchors removeObjectForKey:t];
+                            }
+                        });
                     }
                 }
-                if (handler) handler(data, resp, err);
-            };
-            if (orig) {
-                return ((NSURLSessionDataTask * (*)(id, SEL, NSURLRequest *, void (^)(NSData *, NSURLResponse *, NSError *)))orig)(
-                    selfObj, dataTaskSel, req, handler ? wrapped : nil);
             }
-            return nil;
+            if (origSendEv) {
+                ((void (*)(id, SEL, UIEvent *))origSendEv)(win, sendEvSel, event);
+            }
         });
-        [self appendLog:@"[PROBE] NSURLSession: hooked"];
     }
-}
 
-- (dispatch_source_t)hookFd:(int)targetFd savedFdOut:(int *)savedOut tag:(NSString *)tag {
-    int fds[2];
-    if (pipe(fds) != 0) return nil;
-    int saved = dup(targetFd);
-    *savedOut = saved;
-    dup2(fds[1], targetFd);
-    close(fds[1]);
-    int readFd = fds[0];
-
-    dispatch_queue_t q = dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0);
-    dispatch_source_t src = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)readFd, 0, q);
-    __weak typeof(self) weakSelf = self;
-    dispatch_source_set_event_handler(src, ^{
-        char buf[1024];
-        ssize_t n = read(readFd, buf, sizeof(buf) - 1);
-        if (n > 0) {
-            if (saved >= 0) (void)write(saved, buf, (size_t)n);
-            buf[n] = '\0';
-            NSString *chunk = [NSString stringWithUTF8String:buf];
-            for (NSString *ln in [chunk componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]) {
-                NSString *trimmed = [ln stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-                if (trimmed.length > 0) {
-                    [weakSelf appendLog:[NSString stringWithFormat:@"[%@] %@", tag, trimmed]];
-                }
+    if (touchCls && class_getInstanceMethod(touchCls, locSel)) {
+        origLocImp = install_table_swap(touchCls, locSel, NO, ^CGPoint(UITouch *t, UIView *view) {
+            CGPoint realPt = origLocImp ? ((CGPoint (*)(id, SEL, UIView *))origLocImp)(t, locSel, view) : CGPointZero;
+            CanxeloHost *host = [CanxeloHost sharedHost];
+            if (!host.state.lockEnabled || [host isCanxeloView:view] || [host isCanxeloView:t.view]) {
+                return realPt;
             }
-        }
-    });
-    dispatch_source_set_cancel_handler(src, ^{
-        if (readFd >= 0) close(readFd);
-    });
-    dispatch_resume(src);
-    return src;
-}
+            NSValue *anchorVal = nil;
+            @synchronized (host.lockedTouchAnchors) {
+                anchorVal = [host.lockedTouchAnchors objectForKey:t];
+            }
+            if (!anchorVal) return realPt;
 
-- (void)startDiagnosticProbe {
-    // Ensure NSTemporaryDirectory() exists for in-process URLSession downloads
-    NSString *tmpDir = NSTemporaryDirectory();
-    if (tmpDir.length > 0) {
-        [[NSFileManager defaultManager] createDirectoryAtPath:tmpDir
-                                  withIntermediateDirectories:YES
-                                                   attributes:nil
-                                                        error:nil];
+            CGPoint anchorWin = [anchorVal CGPointValue];
+            UIWindow *win = t.window;
+            CGPoint anchorInView = (view && win) ? [win convertPoint:anchorWin toView:view] : anchorWin;
+            if (host.state.lockMode == 0) {
+                // Full Camera Lock: freeze both X and Y drag deltas
+                return anchorInView;
+            } else {
+                // Vertical Pitch Lock: allow horizontal X look, freeze vertical Y
+                return CGPointMake(realPt.x, anchorInView.y);
+            }
+        });
     }
 
-    // Reset debug log file for clean per-launch capture
-    NSURL *dir = [self canxeloDirURL];
-    if (dir) {
-        [[NSFileManager defaultManager] removeItemAtURL:[dir URLByAppendingPathComponent:kDebugLogFileName] error:nil];
+    if (touchCls && class_getInstanceMethod(touchCls, prevLocSel)) {
+        origPrevLocImp = install_table_swap(touchCls, prevLocSel, NO, ^CGPoint(UITouch *t, UIView *view) {
+            CGPoint realPt = origPrevLocImp ? ((CGPoint (*)(id, SEL, UIView *))origPrevLocImp)(t, prevLocSel, view) : CGPointZero;
+            CanxeloHost *host = [CanxeloHost sharedHost];
+            if (!host.state.lockEnabled || [host isCanxeloView:view] || [host isCanxeloView:t.view]) {
+                return realPt;
+            }
+            NSValue *anchorVal = nil;
+            @synchronized (host.lockedTouchAnchors) {
+                anchorVal = [host.lockedTouchAnchors objectForKey:t];
+            }
+            if (!anchorVal) return realPt;
+
+            CGPoint anchorWin = [anchorVal CGPointValue];
+            UIWindow *win = t.window;
+            CGPoint anchorInView = (view && win) ? [win convertPoint:anchorWin toView:view] : anchorWin;
+            if (host.state.lockMode == 0) {
+                return anchorInView;
+            } else {
+                return CGPointMake(realPt.x, anchorInView.y);
+            }
+        });
     }
 
-    uint32_t count = _dyld_image_count();
-    BOOL foundRM = NO;
-    for (uint32_t i = 0; i < count; i++) {
-        const char *name = _dyld_get_image_name(i);
-        if (!name) continue;
-        if (strstr(name, "RioGame.framework/RioGame") != NULL) {
-            self.rioGameSlide = (uintptr_t)_dyld_get_image_vmaddr_slide(i);
-            [self appendLog:[NSString stringWithFormat:@"RioGame slide: 0x%lx", (unsigned long)self.rioGameSlide]];
-        }
-        if (strstr(name, "riorise_resources_manager_c_api") != NULL) {
-            foundRM = YES;
-        }
-    }
-    [self appendLog:foundRM ? @"RM preloaded: OK" : @"RM preloaded: NO"];
-    [self appendLog:[NSString stringWithFormat:@"BundleID: %@", NSBundle.mainBundle.bundleIdentifier ?: @"(nil)"]];
-
-    self.stderrSource = [self hookFd:STDERR_FILENO savedFdOut:&_savedStderrFd tag:@"ERR"];
-    self.stdoutSource = [self hookFd:STDOUT_FILENO savedFdOut:&_savedStdoutFd tag:@"OUT"];
+    [self appendLog:@"[canxelo] Ready (v5 Camera Lock + Download Fix)"];
 }
 
 - (NSURL *)menuFileURL {
@@ -495,7 +330,6 @@ static NSString *safe_truncate(NSString *s, NSUInteger maxLen) {
     BOOL shouldWrite = ![[NSFileManager defaultManager] fileExistsAtPath:fileURL.path];
     if (!shouldWrite) {
         NSString *existing = [NSString stringWithContentsOfURL:fileURL encoding:NSUTF8StringEncoding error:nil];
-        // Upgrade older built-in HTML automatically unless user marked <!-- custom -->
         if (existing && ![existing containsString:kMenuVersionMarker] && ![existing containsString:@"<!-- custom -->"]) {
             shouldWrite = YES;
         }
@@ -537,15 +371,6 @@ static NSString *safe_truncate(NSString *s, NSUInteger maxLen) {
     CGFloat startX = kSafeMargin;
     CGFloat startY = MAX(44.0, hostWindow.safeAreaInsets.top + kSafeMargin);
 
-    CAShapeLayer *fov = [CAShapeLayer layer];
-    fov.fillColor = [UIColor clearColor].CGColor;
-    fov.strokeColor = [UIColor colorWithRed:0.22 green:0.74 blue:0.97 alpha:0.75].CGColor;
-    fov.lineWidth = 1.5;
-    fov.hidden = YES;
-    fov.zPosition = 9990.0;
-    [hostWindow.layer addSublayer:fov];
-    self.fovRingLayer = fov;
-
     UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
     btn.frame = CGRectMake(startX, startY, kToggleWidth, kToggleHeight);
     [btn setTitle:kBrandName forState:UIControlStateNormal];
@@ -568,7 +393,7 @@ static NSString *safe_truncate(NSString *s, NSUInteger maxLen) {
     CGFloat py = (bounds.size.height - ph) / 2.0;
 
     UIView *panel = [[UIView alloc] initWithFrame:CGRectMake(px, py, pw, ph)];
-    panel.backgroundColor = [UIColor colorWithRed:0.11 green:0.13 blue:0.17 alpha:0.92];
+    panel.backgroundColor = [UIColor colorWithRed:0.10 green:0.12 blue:0.16 alpha:0.94];
     panel.layer.cornerRadius = 14.0;
     panel.layer.borderWidth = 1.0;
     panel.layer.borderColor = [UIColor colorWithRed:0.22 green:0.74 blue:0.97 alpha:0.45].CGColor;
@@ -577,7 +402,7 @@ static NSString *safe_truncate(NSString *s, NSUInteger maxLen) {
     panel.layer.zPosition = 9998.0;
 
     UIView *dragBar = [[UIView alloc] initWithFrame:CGRectMake(0, 0, pw, 26.0)];
-    dragBar.backgroundColor = [UIColor colorWithRed:0.07 green:0.09 blue:0.12 alpha:0.95];
+    dragBar.backgroundColor = [UIColor colorWithRed:0.07 green:0.09 blue:0.12 alpha:0.96];
     UILabel *barTitle = [[UILabel alloc] initWithFrame:CGRectMake(12, 0, 120, 26.0)];
     barTitle.text = kBrandName;
     barTitle.textColor = [UIColor colorWithRed:0.49 green:0.83 blue:0.99 alpha:1.0];
@@ -609,29 +434,16 @@ static NSString *safe_truncate(NSString *s, NSUInteger maxLen) {
     self.panelContainer = panel;
 
     [self reloadMenu];
-
-    CADisplayLink *dl = [CADisplayLink displayLinkWithTarget:self selector:@selector(onFrameTick)];
-    [dl addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
-    self.displayLink = dl;
 }
 
-- (void)onFrameTick {
-    UIWindow *w = self.toggleButton.window;
-    if (!w || !self.fovRingLayer) return;
-
-    if (self.state.aimEnabled) {
-        CGFloat r = MAX(10.0f, MIN(300.0f, self.state.aimFovRadius));
-        CGPoint c = CGPointMake(w.bounds.size.width / 2.0, w.bounds.size.height / 2.0);
-        CGRect rect = CGRectMake(c.x - r, c.y - r, r * 2.0, r * 2.0);
-        self.fovRingLayer.path = [UIBezierPath bezierPathWithOvalInRect:rect].CGPath;
-        self.fovRingLayer.hidden = NO;
+- (void)updatePillStyle {
+    if (!self.toggleButton) return;
+    if (self.state.lockEnabled) {
+        self.toggleButton.layer.borderColor = [UIColor colorWithRed:0.13 green:0.77 blue:0.37 alpha:0.95].CGColor;
+        [self.toggleButton setTitleColor:[UIColor colorWithRed:0.53 green:0.94 blue:0.67 alpha:1.0] forState:UIControlStateNormal];
     } else {
-        self.fovRingLayer.hidden = YES;
-    }
-
-    if (self.rioGameSlide != 0 && kRvaCameraFov != 0 && self.state.povEnabled) {
-        float *fovPtr = (float *)(self.rioGameSlide + kRvaCameraFov);
-        (void)fovPtr;
+        self.toggleButton.layer.borderColor = [UIColor colorWithRed:0.22 green:0.74 blue:0.97 alpha:0.60].CGColor;
+        [self.toggleButton setTitleColor:[UIColor colorWithRed:0.49 green:0.83 blue:0.99 alpha:1.0] forState:UIControlStateNormal];
     }
 }
 
@@ -649,18 +461,19 @@ static NSString *safe_truncate(NSString *s, NSUInteger maxLen) {
     if ([type isEqualToString:@"state"]) {
         NSDictionary *d = body[@"data"];
         if ([d isKindOfClass:[NSDictionary class]]) {
-            CanxeleState st = self.state;
-            st.espEnabled   = [d[@"espEnabled"] boolValue];
-            st.aimEnabled   = [d[@"aimEnabled"] boolValue];
-            st.aimMaxLock   = [d[@"aimMaxLock"] boolValue];
-            st.aimFovRadius = [d[@"aimFovRadius"] floatValue];
-            st.aimBone      = [d[@"aimBone"] intValue];
-            st.aimHeight    = [d[@"aimHeight"] floatValue];
-            st.speedEnabled = [d[@"speedEnabled"] boolValue];
-            st.speedScale   = [d[@"speedScale"] floatValue];
-            st.povEnabled   = [d[@"povEnabled"] boolValue];
-            st.povValue     = [d[@"povValue"] floatValue];
+            CanxeloState st = self.state;
+            st.lockEnabled  = [d[@"lockEnabled"] boolValue];
+            st.lockMode     = [d[@"lockMode"] intValue];
+            st.zoneStartPct = MAX(0.20f, MIN(0.85f, [d[@"zoneStartPct"] floatValue]));
             self.state = st;
+            if (!st.lockEnabled) {
+                @synchronized (self.lockedTouchAnchors) {
+                    [self.lockedTouchAnchors removeAllObjects];
+                }
+            }
+            [self updatePillStyle];
+            [self appendLog:[NSString stringWithFormat:@"[LOCK] enabled=%d mode=%d zone=%.0f%%",
+                             st.lockEnabled, st.lockMode, st.zoneStartPct * 100.0f]];
         }
     } else if ([type isEqualToString:@"cmd"]) {
         NSString *name = body[@"name"];
@@ -728,28 +541,10 @@ static NSString *safe_truncate(NSString *s, NSUInteger maxLen) {
     [gr setTranslation:CGPointZero inView:parent];
 }
 
-// Reverse path: restore swizzles, close pipes/fds, release displayLink, observers, layers, views
 - (void)teardown {
     restore_all_table_swaps();
-    [self.displayLink invalidate];
-    self.displayLink = nil;
-    if (self.stderrSource) {
-        dispatch_source_cancel(self.stderrSource);
-        self.stderrSource = nil;
-    }
-    if (self.stdoutSource) {
-        dispatch_source_cancel(self.stdoutSource);
-        self.stdoutSource = nil;
-    }
-    if (self.savedStderrFd >= 0) {
-        dup2(self.savedStderrFd, STDERR_FILENO);
-        close(self.savedStderrFd);
-        self.savedStderrFd = -1;
-    }
-    if (self.savedStdoutFd >= 0) {
-        dup2(self.savedStdoutFd, STDOUT_FILENO);
-        close(self.savedStdoutFd);
-        self.savedStdoutFd = -1;
+    @synchronized (self.lockedTouchAnchors) {
+        [self.lockedTouchAnchors removeAllObjects];
     }
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
     if (self.launchObserver) {
@@ -762,10 +557,8 @@ static NSString *safe_truncate(NSString *s, NSUInteger maxLen) {
     }
     [self.webView.configuration.userContentController removeScriptMessageHandlerForName:@"canxeloBridge"];
     [self.webView stopLoading];
-    [self.fovRingLayer removeFromSuperlayer];
     [self.panelContainer removeFromSuperview];
     [self.toggleButton removeFromSuperview];
-    self.fovRingLayer = nil;
     self.webView = nil;
     self.panelContainer = nil;
     self.toggleButton = nil;
@@ -777,19 +570,24 @@ static NSString *safe_truncate(NSString *s, NSUInteger maxLen) {
 __attribute__((constructor))
 static void canxelo_entry(void) {
     @autoreleasepool {
-        CanxeleOverlayHost *host = [CanxeleOverlayHost sharedHost];
-        // Install pure ObjC table-swap probes early (zero UIKit access) to catch launch-time errors
-        [host installRuntimeProbes];
+        CanxeloHost *host = [CanxeloHost sharedHost];
+        [host installHooks];
 
         NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
         host.launchObserver = [nc addObserverForName:UIApplicationDidFinishLaunchingNotification
                                               object:nil
                                                queue:[NSOperationQueue mainQueue]
                                           usingBlock:^(__unused NSNotification *note) {
-            [[CanxeleOverlayHost sharedHost] startDiagnosticProbe];
+            NSString *tmpDir = NSTemporaryDirectory();
+            if (tmpDir.length > 0) {
+                [[NSFileManager defaultManager] createDirectoryAtPath:tmpDir
+                                          withIntermediateDirectories:YES
+                                                           attributes:nil
+                                                                error:nil];
+            }
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kAttachDelaySec * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
-                [[CanxeleOverlayHost sharedHost] installOverlay];
+                [[CanxeloHost sharedHost] installOverlay];
             });
         }];
 
@@ -797,7 +595,7 @@ static void canxelo_entry(void) {
                                                  object:nil
                                                   queue:[NSOperationQueue mainQueue]
                                              usingBlock:^(__unused NSNotification *note) {
-            [[CanxeleOverlayHost sharedHost] teardown];
+            [[CanxeloHost sharedHost] teardown];
         }];
     }
 }
